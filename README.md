@@ -1,70 +1,119 @@
 # agent-memory-mcp
 
-本地优先的「三层记忆」+ MCP stdio 服务：给 AI 助手一个可以长期记住事实、又能追溯变更的私有记忆库。
+[![Tests](https://github.com/airkate36/agent-memory-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/airkate36/agent-memory-mcp/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python >= 3.10](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![MCP: stdio](https://img.shields.io/badge/MCP-stdio-6b46c1.svg)](https://modelcontextprotocol.io)
 
-A small, dependency-free Python package that gives an AI assistant a local three-layer memory
-(verbatim messages, atomic impressions, Markdown episodes) and exposes it to MCP clients over
-stdio. Everything is stored in SQLite and plain files on your machine; nothing is sent over the
-network.
+English | [简体中文](README.zh-CN.md)
 
-- 纯 Python 标准库（`sqlite3`、`json`、`pathlib` 等），Python ≥ 3.10，零第三方运行依赖。
-- 一行一条 JSON 的 MCP stdio 服务，协议 `2024-11-05`，服务名 `agent-memory-mcp`。
-- 9 个 MCP 工具：6 个印象工具 + 3 个卷宗工具。
-- 默认只读 `owner == "operator"` 的记忆；写入固定归属 `operator`；敏感号密与关键词落库前打码。
+A local-first, dependency-free **three-layer memory server** for AI assistants, exposed over
+**MCP stdio**. It gives an agent a private memory that can be searched, corrected, superseded, and
+audited — all inside SQLite and plain Markdown files on your own machine.
 
-## 三层记忆
+- Pure Python standard library (`sqlite3`, `json`, `pathlib`, …), Python ≥ 3.10, **zero third-party runtime dependencies**.
+- JSON-RPC over stdin/stdout, protocol `2024-11-05`, server name `agent-memory-mcp`.
+- **9 MCP tools**: 6 impression tools + 3 episode tools.
+- Messages are stored verbatim; sensitive numbers/keys are masked before impressions and episodes are written.
+- No network code, no telemetry, no cloud, no vector database.
 
-| 层 | 真源 | 说明 |
+> If you need a hosted, multi-user memory platform or semantic vector search, this is not that.
+> It is a deliberately small, inspectable memory layer for one person and their local agents.
+
+## Why another memory server?
+
+Most "agent memory" layers collapse everything into one store. This project keeps **three
+independent sources of truth**:
+
+| Layer | Source of truth | What it is |
 | --- | --- | --- |
-| 对话层 | `messages` 表（SQLite） | 原始对话流水，逐字保存（不做打码、不切分）。只提供库 API `store.add_message` / `store.recent_messages`，**不暴露为 MCP 工具**。 |
-| 印象层 | `impressions` 表（SQLite） | 原子事实/结论，一条一事，≤40 字；去重、打码、切分、加权、取代链都在这一层。 |
-| 卷宗层 | `episodes/*.md` | 长文结论、复盘、经验教训；Markdown 文件，文件名即 id，带简单 front matter；可读、可搜。 |
+| Conversation | `messages` table in SQLite | Verbatim chat turns. Stored exactly as given (no masking, no splitting). Available through the library API `store.add_message()` / `store.recent_messages()`, **not** exposed as MCP tools. |
+| Impressions | `impressions` table in SQLite | Atomic facts and conclusions, one fact per row, ≤ 40 characters. Deduplication, masking, splitting, importance, hit counts, and supersede chains live here. |
+| Episodes | `episodes/*.md` | Long-form conclusions, retrospectives and lessons. Plain Markdown files, filename = id, simple front matter. Human-readable and searchable. |
 
-三层都是**真源**，彼此不派生：印象不会覆盖原始对话，卷宗也不会替代印象。事件流水
-（`events.jsonl`）只追加地记录变更，用于追溯。
+All three layers are **sources of truth**; they do not derive from each other. The append-only
+event log (`events.jsonl`) records changes for auditability.
 
-注意「三层记忆 + MCP」的边界：MCP 工具只覆盖**印象层（6 个）和卷宗层（3 个）**；
-对话层 `messages` 没有任何 MCP 工具，需要宿主程序自行调用库 API
-`store.add_message(...)` / `store.recent_messages(...)` 读写。
+The MCP surface intentionally covers **impressions (6 tools) and episodes (3 tools)** only. A
+host application that wants to record the raw conversation can call the library API directly
+(`store.add_message(...)` / `store.recent_messages(...)`) or use the `messages` table.
 
-## 安装
+## How it works
 
-```bash
-# 在仓库根目录执行；需要 Python >= 3.10
-python -m pip install .
-# 开发/本地修改用可编辑安装
-python -m pip install -e .
+```mermaid
+flowchart LR
+    Client["MCP client<br/>Claude Code · Codex · custom agent"] -->|"JSON-RPC / stdio<br/>9 tools"| Server["agent-memory-mcp"]
+    Server --> DB[("memory.db<br/>messages + impressions")]
+    Server --> Episodes["episodes/*.md"]
+    Server --> Events["events.jsonl<br/>append-only audit log"]
+    Client -.->|"host API"| Store["store.add_message()<br/>store.recent_messages()"]
+    Store -.-> DB
 ```
 
-安装后可用：
+- **Read by default**: MCP tools only see memories owned by `operator`. Set
+  `AGENT_MEMORY_READ_AGENT=1` to allow reading other owners too.
+- **Writes from MCP/CLI** are always owned by `operator`. Other owners can be written through the
+  Python API, which is useful for keeping an assistant's own memories separate from human-curated ones.
+- **Masking before storage**: card numbers (Luhn), ID-like strings, API keys (`sk-…`), private-key
+  blocks, and password/verification-code patterns are replaced with placeholders such as
+  `《已隐去：卡号》`. Episodes edited by hand are masked again on read/search output.
+- **Optional FTS5**: if SQLite FTS5 is available, BM25 contributes a bounded boost; otherwise the
+  server silently falls back to bigram + keyword matching.
+
+## Quick start
+
+Requirements: **Python ≥ 3.10**. No other packages are required.
+
+### Install from source
 
 ```bash
-agent-memory-mcp --help
+git clone https://github.com/airkate36/agent-memory-mcp.git
+cd agent-memory-mcp
+python -m pip install .
 agent-memory-mcp --selftest
-# 不安装也可以直接以模块方式运行（mcp.json 里把 command 换成 python 即可）
+```
+
+Or run without installing:
+
+```bash
 python -m agent_memory_mcp --selftest
 python -m agent_memory_mcp
 ```
 
-数据默认写在 `~/.agent-memory-mcp/`（Windows 为用户主目录下的 `.agent-memory-mcp`）：
+### Try the CLI
+
+```bash
+python -m agent_memory_mcp add "用户偏好喝乌龙茶，不加糖。" --keywords "乌龙茶,偏好"
+python -m agent_memory_mcp search "乌龙茶" --limit 3
+python -m agent_memory_mcp episode save demo-episode \
+  --title "部署复盘" --body "先验证备份，再迁移数据库。"
+python -m agent_memory_mcp episode read demo-episode
+python -m agent_memory_mcp episode search "备份"
+python -m agent_memory_mcp events --limit 20
+```
+
+Data is stored under `~/.agent-memory-mcp/` by default (Windows:
+`%USERPROFILE%\.agent-memory-mcp`):
 
 ```text
 ~/.agent-memory-mcp/
 ├── memory.db          # messages + impressions
-├── events.jsonl       # 只追加事件流水（>4 MiB 时轮转到 events-YYYYMM.jsonl）
-├── episodes/          # 卷宗 Markdown 文件
-└── synonyms.json      # 可选：自定义同义词组（默认不存在，即空组）
+├── events.jsonl       # append-only events (>4 MiB rotates to events-YYYYMM.jsonl)
+├── episodes/          # Markdown episodes
+└── synonyms.json      # optional custom synonym groups
 ```
 
-## MCP 接入
+Override the directory with `AGENT_MEMORY_HOME`; it is read on every call.
 
-服务通过 stdin/stdout 通信，日志/错误写 stderr，不需要端口。
+## Connect an MCP client
+
+The server uses stdin/stdout for JSON-RPC and writes logs/errors to stderr. No port is opened.
 
 ### Claude Code
 
 ```bash
 claude mcp add agent-memory-mcp -- agent-memory-mcp
-# 想指定数据目录：
+# with a custom data directory:
 claude mcp add agent-memory-mcp -e AGENT_MEMORY_HOME=~/.agent-memory-mcp -- agent-memory-mcp
 ```
 
@@ -74,7 +123,7 @@ claude mcp add agent-memory-mcp -e AGENT_MEMORY_HOME=~/.agent-memory-mcp -- agen
 codex mcp add agent-memory-mcp -- agent-memory-mcp
 ```
 
-### 通用 `mcp.json`（见 `examples/mcp.json`）
+### Generic `mcp.json` (also in [`examples/mcp.json`](examples/mcp.json))
 
 ```json
 {
@@ -90,108 +139,102 @@ codex mcp add agent-memory-mcp -- agent-memory-mcp
 }
 ```
 
-还没 `pip install` 时，把 `command` 改成解释器、`args` 改成 `["-m", "agent_memory_mcp"]`，
-并把仓库根目录加到 `PYTHONPATH` 或在该目录下启动即可。服务端配置名（`mcpServers` 的键）
-由客户端使用，可自定义为 `agent-memory`；`initialize` 返回的 `serverInfo.name` 固定是
-`agent-memory-mcp`。
+Without `pip install`, use your Python interpreter with `args: ["-m", "agent_memory_mcp"]` and add
+the repository root to `PYTHONPATH` (or start in the repository directory). The key under
+`mcpServers` is client-chosen; `serverInfo.name` returned by `initialize` is always
+`agent-memory-mcp`.
 
-### 环境变量
+### Environment variables
 
-| 变量 | 取值 | 作用 |
+| Variable | Values | Purpose |
 | --- | --- | --- |
-| `AGENT_MEMORY_HOME` | 目录路径 | 数据目录；默认 `~/.agent-memory-mcp`。每次调用时读取，改环境变量立即生效。 |
-| `AGENT_MEMORY_READ_AGENT` | `1` / `true` / `yes` / `on`（大小写不敏感） | 打开读侧闸：允许读属于其他 owner（如 `agent`）的记忆与卷宗。默认关闭，只读 `operator`。 |
-| `AGENT_MEMORY_QUIET` | `1` / `on` / `true` / `yes` 静默；`all` 显示所有重复报告 | 控制 stderr 上的可选错误提示。 |
+| `AGENT_MEMORY_HOME` | directory path | Data directory; defaults to `~/.agent-memory-mcp`. Read on every call. |
+| `AGENT_MEMORY_READ_AGENT` | `1` / `true` / `yes` / `on` | Open the read gate: allow reading memories/episodes owned by other owners (e.g. `agent`). Default: closed, `operator` only. |
+| `AGENT_MEMORY_QUIET` | `1` / `on` / `true` / `yes` (quiet); `all` (show all duplicate reports) | Controls optional stderr warnings. |
 
-CLI 的人类可读子命令：
+## MCP tools
 
-```bash
-python -m agent_memory_mcp search "乌龙茶" --limit 3
-python -m agent_memory_mcp add "用户偏好喝乌龙茶，不加糖。" --keywords "乌龙茶, 偏好"
-python -m agent_memory_mcp episode save demo-episode --title "部署复盘" --body "先验证备份，再迁移数据库。"
-python -m agent_memory_mcp episode read demo-episode
-python -m agent_memory_mcp episode list
-python -m agent_memory_mcp episode search "备份"
-python -m agent_memory_mcp events --limit 20
-python -m agent_memory_mcp selftest
-```
+**Impressions (6)**
 
-`python -m agent_memory_mcp`（不带参数）与 `serve` 都启动 MCP stdio 服务；`--help`/`--version`/`--selftest` 也保持一致。
-
-## MCP 工具
-
-**印象层（6 个）**
-
-| 工具 | 参数 | 行为 |
+| Tool | Key arguments | Behavior |
 | --- | --- | --- |
-| `memory_search` | `query`（必填）, `limit`（默认 3，1–20） | 按相关度检索 `active` 且可读的记忆，返回 `#id`、相关度、正文、关键词；命中会累加 `hits`。 |
-| `memory_read` | `id` | 读一条完整记忆卡片（正文、关键词、归属、状态、命中次数、取代标记）。 |
-| `memory_remember` | `text`（必填）, `keywords`（可选，逗号分隔或数组）, `importance`（可选，0.05–1，默认 0.8） | 正文与每个关键词打码 → 切分 → 去重写入；返回写了多少条。超长文本最多拆 3 条（每段 ≤40 字），超出部分不写入并在回执里说明。 |
-| `memory_forget` | `id`, `reason`（可选） | 软删除：标记 `archived`，正文保留可追溯，不再被召回；写 `status` 事件。 |
-| `memory_supersede` | `old_id`, `text`, `keywords`（可选）, `importance`（可选） | 写入新条并让旧条变为 `superseded`（`superseded_by` 指向新条）；旧条必须是 `active`/`faded`；新内容重复时旧条不改；失败回滚归档新条。 |
-| `memory_events` | `limit`（默认 20，1–200）, `kind`（可选）, `id`（可选，按印象编号过滤） | 查看最近事件流水；`detail` 里的 `text`/`title`/`from`/`to` 在返回时打码，写入 `events.jsonl` 前所有字符串字段与备注也已脱敏。 |
+| `memory_search` | `query` (required), `limit` (default 3, 1–20) | Search active, readable memories; returns `#id`, score, text and keywords; increments `hits`. |
+| `memory_read` | `id` | Read one full memory card: text, keywords, owner, status, hits, supersede pointer. |
+| `memory_remember` | `text` (required), `keywords` (comma-separated or array), `importance` (0.05–1, default 0.8) | Mask → split → deduplicate → insert. Long text is split into at most 3 rows (≤40 chars each); overflow is reported, not silently dropped. |
+| `memory_forget` | `id`, `reason` (optional) | Soft delete: mark `archived`; text stays for audit but is no longer recalled. |
+| `memory_supersede` | `old_id`, `text`, `keywords`, `importance` | Insert a new memory and mark the old one `superseded`, with `superseded_by` pointing to the new id. Old must be `active`/`faded`; duplicate new text leaves old unchanged; failure rolls back. |
+| `memory_events` | `limit` (default 20, 1–200), `kind`, `id` | Recent audit events; text/title/from/to are masked on output and before writing to `events.jsonl`. |
 
-可选 `min_score`（默认 0.5）可在评测/调试时放宽检索门槛，不写进工具的公开 schema。
+`min_score` (default 0.5) exists for evaluation/debugging and is intentionally not part of the
+public tool schema.
 
-**卷宗层（3 个）**
+**Episodes (3)**
 
-| 工具 | 参数 | 行为 |
+| Tool | Key arguments | Behavior |
 | --- | --- | --- |
-| `episode_save` | `title`（必填）, `body`（必填）, `id`（可选）, `keywords`（可选）, `lesson`（可选） | 写入或覆盖 `episodes/<id>.md`；不传 id 自动生成 `ep-<日期>-<时间>-<slug>`；标题/正文/结论/关键词落盘前打码。 |
-| `episode_read` | `id` | 返回卷宗元信息与正文（标题、关键词、结论、正文读取时打码，手工改过的 Markdown 也生效）。 |
-| `episode_search` | `query`（必填）, `limit`（默认 5，1–20） | 在标题+正文+结论上做 bigram 检索，返回相关度与 120 字摘录、结论（摘录、标题、结论均打码）。 |
+| `episode_save` | `title` (required), `body` (required), `id`, `keywords`, `lesson` | Write or overwrite `episodes/<id>.md`; without `id` generates `ep-<date>-<time>-<slug>`. Masks title/body/lesson/keywords before writing. |
+| `episode_read` | `id` | Return metadata and body; masks fields on read, including manually edited Markdown. |
+| `episode_search` | `query` (required), `limit` (default 5, 1–20) | Bigram search over title + body + lesson; returns score, 120-char snippet, lesson (all masked). |
 
-**协议行为**：`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`；
-通知没有 `id` 不回包。坏 JSON 回 `-32700`，合法但非对象回 `-32600`，未知方法回 `-32601`，
-未知工具/坏参数回 `-32602`，工具内部异常回正常响应但 `result.isError: true`，进程继续服务。
-自检 `--selftest` 在临时目录里跑完整握手 + 工具 + 坏输入流程，结束后删除临时目录。
+Protocol behavior: `initialize`, `notifications/initialized`, `ping`, `tools/list`,
+`tools/call`; notifications without `id` get no response. Invalid JSON returns `-32700`; a valid
+non-object returns `-32600`; unknown methods `-32601`; unknown tool/bad arguments `-32602`; tool
+exceptions return a normal response with `result.isError: true` while the server keeps serving.
+`--selftest` runs a full handshake + tool + bad-input sequence in a temporary directory and
+removes it afterwards.
 
-## 隐私与读写闸
+## Privacy and access boundaries
 
-- **不发网**：没有任何网络代码、遥测或下载；数据只在 `AGENT_MEMORY_HOME` 与 stderr。
-- **读侧闸**：MCP 默认只返回 `owner == "operator"` 的印象与卷宗；`memory_search`/`memory_read`/
-  `memory_supersede`/`memory_forget`/`episode_read`/`episode_search` 都受它约束；设置
-  `AGENT_MEMORY_READ_AGENT=1` 才放开。`memory_events` 不按 owner 过滤（事件流水整体可见）。
-- **写侧归属**：MCP 与 CLI 写入 `impressions`、`episodes` 时 owner 固定为 `operator`；其他 owner
-  的数据只能通过库 API（`api.remember(owner=...)` / `store.add_impression(owner=...)` /
-  `episodes.save(owner=...)`）写入，适合宿主程序把蒸馏结果与助手的主动记忆分开。
-- **敏感闸**：落库前对印象正文与关键词、卷宗标题/正文/结论/关键词打码，占位符形如
-  `《已隐去：卡号》`；事件流水写入前对字符串字段与备注脱敏。手工改过的卷宗在读取/检索
-  输出时再次打码。详见 `docs/PRIVACY.md`；`messages` 表按设计逐字保存，不打码。
-- 默认库在用户主目录 `.agent-memory-mcp/`，不要把它提交到版本库（`.gitignore` 已忽略）。
-  删除数据：停止服务后删除该目录即可。
+- **No network**: no HTTP calls, telemetry, or downloads. Data lives only in `AGENT_MEMORY_HOME`
+  and logs go to stderr.
+- **Read gate**: MCP returns only `owner == "operator"` impressions and episodes by default;
+  `memory_search`, `memory_read`, `memory_supersede`, `memory_forget`, `episode_read` and
+  `episode_search` all respect it. `AGENT_MEMORY_READ_AGENT=1` opens it.
+  `memory_events` is not owner-filtered (event stream is visible as a whole).
+- **Write ownership**: MCP and CLI writes to `impressions` and `episodes` always use
+  `owner = "operator"`. Other owners are available only through the library API
+  (`api.remember(owner=...)`, `store.add_impression(owner=...)`, `episodes.save(owner=...)`).
+- **Sensitive gate**: masks before writing impressions and episodes, and again on output for
+  manually edited episodes. It is regex-based and is **not** a compliance-grade redaction system.
+  See [`docs/PRIVACY.md`](docs/PRIVACY.md).
+- **Raw messages are not masked** by design. Do not enable raw message storage for data you are
+  not allowed to keep locally.
+- Default data directory is under your home directory; `.gitignore` excludes it. To delete data,
+  stop the server and remove that directory.
 
-## 检索设计（简述）
+## Search design (summary)
 
-1. 文本切成「CJK 重叠二元组 + 小写拉丁词」；支持可选 `synonyms.json` 查询扩展（默认无同义词）。
-2. 词项权重用平滑 IDF：`idf = log((N + 1) / (1 + df)) + 1`；内容分 `raw = Σ tf·idf`。
-3. 关键词加分：查询词命中条目关键词时每次加 `0.55`，封顶 `1.1`（至少命中 1 个才加）。
-4. FTS5（`impressions_fts` 虚表）可用时用其 `bm25()` 给每条命中行算归一化 bm25 加分：
-   `bm25()` 越小越好且为负，`fts.scores` 按本次命中集合的最大绝对值把原始值归一化到
-   0..1（最佳行 `fts_score = 1.0`），作为 `fts_score`（最高 `+0.35`）叠加；FTS 只给已有
-   bigram/关键词重叠的候选加分，不会单独引入候选。FTS5 不可用、索引缺失或查询报错时静默
-   降级为 `{}`（`fts_score = 0`）；缺失时靠 bigram 与关键词仍可检索，不报错。
-5. 最终分 `score = raw · D · 2.5 / sqrt(词数) + keyword_bonus + 0.35 · fts_score`；
-   `D = importance × max(0.8, 0.5^(days/180)) × (1 + min(0.15, 0.3·log1p(hits)))`，
-   默认门槛 `min_score = 0.5`。
-6. 排序按 `(-score, id)`，返回前 `limit` 条并 `hits += 1`。
+1. Text is tokenized into overlapping CJK bigrams + lowercase Latin words; optional
+   `synonyms.json` query expansion (`{"groups": [["term a", "term b"], ...]}`) is supported but
+   contains no built-in personal/domain synonyms.
+2. Smoothed IDF: `idf = log((N + 1) / (1 + df)) + 1`; content score `raw = Σ tf·idf`.
+3. Keyword bonus: each query term matching a row's keywords adds `0.55`, capped at `1.1`
+   (requires at least one keyword hit).
+4. Optional FTS5: if available, normalized BM25 adds up to `+0.35`; FTS only boosts candidates
+   already found by bigram/keyword overlap, and fails silently to `{}` when unavailable.
+5. Final score: `score = raw · D · 2.5 / sqrt(term_count) + keyword_bonus + 0.35 · fts_score`,
+   with `D = importance × max(0.8, 0.5^(days/180)) × (1 + min(0.15, 0.3·log1p(hits)))` and
+   default threshold `min_score = 0.5`.
+6. Sort by `(-score, id)`, return top `limit`, increment `hits`.
 
-## 局限与已知取舍
+This is lexical retrieval (bigrams + keywords + FTS), not embeddings.
 
-- 检索是词面匹配（bigram + 关键词 + FTS），不是语义向量；同义表达需要自己写 `synonyms.json`
-  （格式 `{"groups": [["说法一", "说法二"], ...]}`，不内置任何个人/领域同义词）。
-- 去重只针对同一 `agent_id` 下 `status = 'active'` 的完全相同文本或去标点/空白/大小写后的指纹；
-  已归档/已被取代的内容重新写入会被当作新条目。
-- 超长文本超过 3×40 字的部分不会自动保存，回执会提示剩余段数。
-- 敏感信息是正则规则（银行卡 Luhn、证件、`sk-` 等密钥、私钥块、密码/验证码上下文词），
-  不保证回忆出所有自由格式秘密；不要把它当合规脱敏系统。
-- `memory_events` 不做 owner 过滤，事件里的正文片段与标题已打码，但仍可能暴露操作时间与条数。
-- FTS5 索引按内容指纹判断是否过期，检索时按需重建；FTS5 不可用时自动跳过，不报错。
-- 单进程本地 SQLite，未实现多进程并发写协调、加密、服务端鉴权与网络传输。
-- 卷宗是普通 Markdown，front matter 只保证 `id`/`title`/`created_at` 等基础字段，手改文件可读，
-  但手改后需自行保持格式（解析器坏行会跳过，不让检索崩溃）。
+## Limitations and trade-offs
 
-## 测试与自检
+- Lexical search, not semantic vectors; synonyms need `synonyms.json`.
+- Deduplication applies only to `status = 'active'` rows of the same `agent_id` with identical
+  text or punctuation/whitespace/case-normalized fingerprint; archived/superseded text writes as
+  a new row.
+- Text longer than 3 × 40 characters is not all stored; the response reports the remainder.
+- Sensitive-info detection is regex-based (Luhn card numbers, IDs, `sk-` keys, private-key blocks,
+  password/code contexts); it will not catch every free-form secret.
+- `memory_events` is not owner-filtered; text/title snippets are masked, but timestamps and counts
+  remain visible.
+- Single-process local SQLite; no multi-process write coordination, encryption, or server auth.
+- Episodes are plain Markdown with small front matter; manually edited files are readable, but you
+  are responsible for keeping the format parseable (malformed lines are skipped, not fatal).
+
+## Tests
 
 ```bash
 python -m unittest discover -s tests -v
@@ -199,8 +242,25 @@ python -m agent_memory_mcp --selftest
 python -m compileall -q agent_memory_mcp examples tests
 ```
 
-测试只依赖标准库，临时数据写在 `tests/.tmp/` 并在每个用例结束时删除；不依赖任何主仓或外部服务。
+Tests use only the standard library and write temporary data under `tests/.tmp/`, cleaned up after
+each case. No dependency on the parent project or external services.
 
-## 许可
+## Repository layout
 
-MIT，见 `LICENSE`。更多设计说明见 `docs/DESIGN.md`，隐私细节见 `docs/PRIVACY.md`。
+```text
+agent_memory_mcp/   # package: store, recall, episodes, events, MCP server, CLI
+docs/               # DESIGN.md and PRIVACY.md
+examples/           # generic mcp.json and client demo
+tests/              # stdlib unittest suite
+```
+
+## Contributing
+
+Issues and pull requests are welcome. Please run the test suite and `--selftest` before opening a
+PR. This project intentionally stays small and dependency-free; discuss new runtime dependencies
+before adding them.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE). Detailed design notes: [`docs/DESIGN.md`](docs/DESIGN.md); privacy
+details: [`docs/PRIVACY.md`](docs/PRIVACY.md).
