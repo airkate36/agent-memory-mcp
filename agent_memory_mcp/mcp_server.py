@@ -12,18 +12,19 @@ Protocol ``2024-11-05``; server name ``agent-memory-mcp``.  Supported methods:
   process keeps serving)
 * unexpected server error   → ``-32603`` Internal error
 
-Tools (six impression tools + three episode tools)::
+Tools (six impression tools + six episode tools)::
 
     memory_search(query, limit)        memory_read(id)
     memory_remember(text, keywords)    memory_forget(id, reason)
     memory_supersede(old_id, text, keywords)
-    memory_events(limit, kind)
+    memory_list_events(limit, kind, id)
     episode_save(id, title, body)      episode_read(id)
-    episode_search(query, limit)
+    episode_search(query, limit)       episode_list(limit, status)
+    episode_forget(id, reason)         episode_supersede(old_id, body, ...)
 
 Read gate: by default only rows owned by ``operator`` are searchable, readable,
-supersedable or listed; setting ``AGENT_MEMORY_READ_AGENT=1`` opens reads to every
-owner.  Writes through MCP are always owned by ``operator``.
+supersedable, archivable or listed; setting ``AGENT_MEMORY_READ_AGENT=1`` opens
+reads to every owner.  Writes through MCP are always owned by ``operator``.
 
 Search also accepts two optional, undocumented-in-schema arguments for power
 users: ``min_score`` (float, default 0.5) and ``importance`` on
@@ -143,7 +144,7 @@ _TOOL_DEFS: list[dict] = [
         },
     },
     {
-        "name": "memory_events",
+        "name": "memory_list_events",
         "description": (
             "查看记忆的变更流水（新增、状态变化、取代、归档、恢复等），按时间顺序返回最近几条。"
             "流水里的正文片段与状态变化字段已打码。"
@@ -188,7 +189,7 @@ _TOOL_DEFS: list[dict] = [
     },
     {
         "name": "episode_read",
-        "description": "按编号读一份完整卷宗（标题、时间、关键词、正文、结论）。",
+        "description": "按编号读一份完整卷宗（标题、时间、关键词、状态、正文、结论）；被归档/被取代的卷宗仍可读取追溯。",
         "inputSchema": {
             "type": "object",
             "properties": {"id": {"type": "string", "description": "卷宗编号"}},
@@ -197,7 +198,7 @@ _TOOL_DEFS: list[dict] = [
     },
     {
         "name": "episode_search",
-        "description": "在卷宗库里按关键词或句子检索长文结论，返回相关度最高的几份卷宗及正文摘录。",
+        "description": "在卷宗库里按关键词或句子检索处于 active 的长文结论，返回相关度最高的几份卷宗及正文摘录；已归档/被取代的卷宗不参与检索。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -205,6 +206,69 @@ _TOOL_DEFS: list[dict] = [
                 "limit": {"type": "integer", "description": "最多返回几份（默认 5，范围 1–20）", "minimum": 1, "maximum": 20},
             },
             "required": ["query"],
+        },
+    },
+    {
+        "name": "episode_list",
+        "description": (
+            "列出卷宗（编号 | 标题 | 时间 | 归属 | 状态），默认只列 active；"
+            "status 可选 active / archived / superseded / all。受 owner 读闸约束。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "最多返回几份（默认 20，范围 1–100）",
+                    "minimum": 1,
+                    "maximum": 100,
+                },
+                "status": {
+                    "type": "string",
+                    "description": "可选：按状态过滤（active / archived / superseded / all，默认 active）",
+                    "enum": ["active", "archived", "superseded", "all"],
+                },
+            },
+        },
+    },
+    {
+        "name": "episode_forget",
+        "description": (
+            "归档一份 active 卷宗（软删除：status 变为 archived 并记下原因，"
+            "正文与文件保留可追溯，不再参与检索）。已归档/已取代的卷宗会返回提示。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "要归档的卷宗编号"},
+                "reason": {"type": "string", "description": "可选：归档原因（写入卷宗与事件流水）"},
+            },
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "episode_supersede",
+        "description": (
+            "用一份新卷宗取代旧卷宗：旧卷宗必须处于 active，标记为 superseded 并保留可追溯，"
+            "不再参与检索；新卷宗自动生成编号并写入。title 默认沿用旧标题，"
+            "keywords / lesson / importance 未给时继承旧值。失败会回滚新卷宗，旧卷宗不改动。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "old_id": {"type": "string", "description": "被取代的旧卷宗编号"},
+                "body": {"type": "string", "description": "新卷宗正文（Markdown）"},
+                "title": {"type": "string", "description": "可选：新卷宗标题（默认沿用旧标题）"},
+                "keywords": {"type": "string", "description": "可选：逗号分隔的关键词（默认继承旧关键词）"},
+                "lesson": {"type": "string", "description": "可选：一句话结论（默认继承旧结论）"},
+                "importance": {
+                    "type": "number",
+                    "description": "可选：重要度 0–1（默认继承旧值）",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                },
+            },
+            "required": ["old_id", "body"],
         },
     },
 ]
@@ -589,7 +653,7 @@ class MemoryServer:
             f"不再参与召回。{extra}"
         )
 
-    def _tool_memory_events(self, args: dict) -> str:
+    def _tool_memory_list_events(self, args: dict) -> str:
         kind = args.get("kind")
         if kind is not None:
             kind = str(kind).strip()
@@ -665,22 +729,28 @@ class MemoryServer:
         ep = episodes.read(episode_id, episodes_dir=self.episodes_dir)
         if ep is None:
             return f"没有找到卷宗「{episode_id}」。"
-        if not self._owner_ok(ep.get("owner")):
-            return (
-                f"卷宗「{episode_id}」（归属 {ep.get('owner')}）不在可读范围："
-                "默认只允许读取归属 operator 的内容（设置 AGENT_MEMORY_READ_AGENT=1 可放开）。"
-            )
+        refusal = self._check_episode_owner(ep, episode_id)
+        if refusal:
+            return refusal
         body, _hits = sensitive.redact(ep.get("body", ""))
         title_text = sensitive.redact(str(ep.get("title") or ""))[0]
         lesson_text = sensitive.redact(str(ep.get("lesson") or ""))[0]
         keywords_raw = ", ".join(
             sensitive.redact(str(k))[0] for k in (ep.get("keywords") or [])
         )
+        status = str(ep.get("status") or "active")
+        status_text = status
+        if status == "superseded" and ep.get("superseded_by"):
+            status_text += f" · 被替代为 {ep['superseded_by']}"
+        elif status == "archived" and ep.get("archive_reason"):
+            reason = sensitive.redact(str(ep.get("archive_reason") or ""))[0]
+            status_text += f" · 归档原因：{reason}"
         lines = [
             f"# {title_text}",
             f"编号：{ep.get('id', '')}",
             f"时间：{ep.get('created_at', '')}",
             f"归属：{ep.get('owner', '')} · 关键词：{keywords_raw or '（无）'}",
+            f"状态：{status_text}",
         ]
         if ep.get("lesson"):
             lines.append(f"结论：{lesson_text}")
@@ -702,16 +772,19 @@ class MemoryServer:
             query, limit, episodes_dir=self.episodes_dir, owner=owner_filter
         )
         if not hits:
-            visible = episodes.list(self.episodes_dir)
+            visible = episodes.list(self.episodes_dir, status="active")
             if owner_filter is not None:
                 visible = [e for e in visible if e.get("owner") == OWNER_SELF]
             if not visible:
-                if episodes.list(self.episodes_dir) and not self.gate_open:
+                all_rows = episodes.list(self.episodes_dir, status="all")
+                if all_rows and not self.gate_open:
                     return (
                         "卷宗库里没有可读的卷宗：默认只允许读取归属 operator 的卷宗"
                         "（设置 AGENT_MEMORY_READ_AGENT=1 可放开读侧闸）。"
                     )
-                return "卷宗库是空的。"
+                if not all_rows:
+                    return "卷宗库是空的。"
+                return "没有找到相关的卷宗。可以换个说法或换关键词。"
             return "没有找到相关的卷宗。可以换个说法或换关键词。"
         blocks: list[str] = []
         for score, ep in hits:
@@ -728,6 +801,208 @@ class MemoryServer:
                 block += f"\n结论：{lesson_text}"
             blocks.append(block)
         return f"找到 {len(hits)} 份卷宗：\n\n" + "\n\n".join(blocks)
+
+    def _check_episode_owner(self, ep: dict, episode_id: str | None = None) -> str | None:
+        """Returns a refusal message when the episode is outside the read gate."""
+        if self._owner_ok(ep.get("owner")):
+            return None
+        label = episode_id or ep.get("id", "")
+        return (
+            f"卷宗「{label}」（归属 {ep.get('owner')}）不在可读范围："
+            "默认只允许读取归属 operator 的内容（设置 AGENT_MEMORY_READ_AGENT=1 可放开）。"
+        )
+
+    @staticmethod
+    def _parse_episode_importance(args: dict) -> float | None:
+        if "importance" not in args or args.get("importance") is None:
+            return None
+        value = args["importance"]
+        try:
+            if isinstance(value, bool):
+                raise ValueError
+            imp = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("importance 必须是 0–1 之间的数字。") from None
+        if not (0.0 <= imp <= 1.0):
+            raise ValueError("importance 取值范围是 0–1（默认 0.8）。")
+        return imp
+
+    def _tool_episode_list(self, args: dict) -> str:
+        raw_status = args.get("status", "active")
+        if raw_status is None:
+            raw_status = "active"
+        if not isinstance(raw_status, str):
+            raise ValueError("参数 status 必须是字符串。")
+        status = raw_status.strip().lower() or "active"
+        if status not in episodes.LIST_STATUSES:
+            return (
+                f"没有「{raw_status}」这种状态。可选："
+                f"{' / '.join(episodes.LIST_STATUSES)}"
+            )
+        try:
+            limit = int(args.get("limit", 20))
+        except (TypeError, ValueError):
+            limit = 20
+        limit = max(1, min(100, limit))
+        all_rows = episodes.list(self.episodes_dir, status="all")
+        visible = [e for e in all_rows if self._owner_ok(e.get("owner"))]
+        if not visible:
+            if all_rows and not self.gate_open:
+                return (
+                    "卷宗库里没有可读的卷宗：默认只允许读取归属 operator 的卷宗"
+                    "（设置 AGENT_MEMORY_READ_AGENT=1 可放开读侧闸）。"
+                )
+            return "卷宗库是空的。"
+        if status == "all":
+            rows = visible
+        else:
+            rows = [e for e in visible if e.get("status", "active") == status]
+        if not rows:
+            return f"没有状态为 {status} 的卷宗。"
+        lines = ["编号 | 标题 | 时间 | 归属 | 状态"]
+        for ep in rows[:limit]:
+            title_text = sensitive.redact(str(ep.get("title") or ""))[0]
+            lines.append(
+                f"{ep.get('id', '')} | {title_text} | {ep.get('created_at', '')} | "
+                f"{ep.get('owner', '')} | {ep.get('status', 'active')}"
+            )
+        return "\n".join(lines)
+
+    def _tool_episode_forget(self, args: dict) -> str:
+        episode_id = self._req_str(args, "id").strip()
+        ep = episodes.read(episode_id, episodes_dir=self.episodes_dir)
+        if ep is None:
+            return f"没有找到卷宗「{episode_id}」。"
+        refusal = self._check_episode_owner(ep, episode_id)
+        if refusal:
+            return refusal
+        reason = args.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            raise ValueError("参数 reason 必须是字符串。")
+        reason = str(reason or "").strip()[:200]
+        status = str(ep.get("status") or "active")
+        if status == "archived":
+            return f"卷宗「{episode_id}」已经是归档状态。"
+        if status == "superseded":
+            new_id = ep.get("superseded_by", "")
+            return (
+                f"卷宗「{episode_id}」已被取代（被替代为 {new_id}），不能归档；"
+                "只有 active 卷宗可以归档。"
+            )
+        if status != "active":
+            return f"卷宗「{episode_id}」当前状态是 {status}，只有 active 卷宗可以归档。"
+        try:
+            archived = episodes.archive(
+                episode_id,
+                reason,
+                episodes_dir=self.episodes_dir,
+                events_path=self.events_path,
+            )
+        except Exception as exc:  # noqa: BLE001 - report failure without partial state
+            return f"归档失败：{type(exc).__name__}: {exc}"
+        if archived is None:
+            return f"没有找到卷宗「{episode_id}」。"
+        return (
+            f"已归档卷宗 {episode_id}：正文保留可追溯，不再参与检索，"
+            "变更已写入事件流水。"
+        )
+
+    def _tool_episode_supersede(self, args: dict) -> str:
+        old_id = self._req_str(args, "old_id").strip()
+        body = self._req_str(args, "body")
+        old = episodes.read(old_id, episodes_dir=self.episodes_dir)
+        if old is None:
+            return f"没有找到卷宗「{old_id}」。"
+        refusal = self._check_episode_owner(old, old_id)
+        if refusal:
+            return refusal
+        status = str(old.get("status") or "active")
+        if status != "active":
+            return (
+                f"旧卷宗「{old_id}」当前状态是 {status}，只有 active 的卷宗能被取代。"
+            )
+        title = args.get("title")
+        if title is None:
+            title = old.get("title", "")
+        elif not isinstance(title, str):
+            raise ValueError("参数 title 必须是字符串。")
+        title = title.strip() or old.get("title", "")
+        keywords = self._opt_keywords(args)
+        if keywords is None:
+            keywords = list(old.get("keywords") or [])
+        lesson = args.get("lesson")
+        if lesson is None:
+            lesson = old.get("lesson", "")
+        elif not isinstance(lesson, str):
+            raise ValueError("参数 lesson 必须是字符串。")
+        importance = self._parse_episode_importance(args)
+        if importance is None:
+            importance = float(old.get("importance", 0.8))
+        new_id = None
+        saved: dict = {}
+        try:
+            saved = episodes.save(
+                None,
+                title,
+                body,
+                episodes_dir=self.episodes_dir,
+                agent_id="default",
+                owner=OWNER_SELF,
+                importance=importance,
+                keywords=keywords,
+                lesson=lesson,
+                record_event=False,
+            )
+            new_id = saved["id"]
+            marked = episodes.mark_superseded(
+                old_id,
+                new_id,
+                episodes_dir=self.episodes_dir,
+                record_event=False,
+                events_path=self.events_path,
+            )
+            if marked is None:
+                raise RuntimeError(f"旧卷宗「{old_id}」不存在")
+        except Exception as exc:  # noqa: BLE001 - roll back the new file on failure
+            if new_id:
+                try:
+                    (self.episodes_dir / f"{new_id}.md").unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return (
+                f"取代失败：{type(exc).__name__}: {exc}；新卷宗已回滚，旧卷宗未改动。"
+            )
+        try:
+            events.log(
+                "slot",
+                ids=saved.get("sources", []),
+                by="agent",
+                source="episode",
+                detail={
+                    "episode": new_id,
+                    "title": str(saved.get("title", ""))[:80],
+                    "episode_owner": saved.get("owner", OWNER_SELF),
+                    "overwrite": False,
+                },
+                path=self.events_path,
+            )
+            events.log(
+                "supersede",
+                ids=[],
+                by="agent",
+                source="episode",
+                detail={"episode": old_id, "old_id": old_id, "new_id": new_id},
+                path=self.events_path,
+            )
+        except Exception:  # noqa: BLE001 - audit is best-effort
+            pass
+        note = (
+            f"已用卷宗 {new_id} 取代 {old_id}：旧卷宗标记为 superseded 并保留可追溯，"
+            "不再参与检索。"
+        )
+        if saved.get("redacted"):
+            note += f"\n敏感信息已隐去：{str(saved['redacted']).removeprefix('已隐去 ')}。"
+        return note
 
 
 # ---------------------------------------------------------------------------
@@ -801,12 +1076,15 @@ def selftest(verbose: bool = False) -> tuple[bool, list[str]]:
             "memory_remember",
             "memory_forget",
             "memory_supersede",
-            "memory_events",
+            "memory_list_events",
             "episode_save",
             "episode_read",
             "episode_search",
+            "episode_list",
+            "episode_forget",
+            "episode_supersede",
         }
-        check(len(tools) == 9 and wanted.issubset(set(names)), f"tools/list: {len(tools)} tools ({', '.join(names)})")
+        check(len(tools) == 12 and wanted.issubset(set(names)), f"tools/list: {len(tools)} tools ({', '.join(names)})")
         empty_text = by_id.get(3, {}).get("result", {}).get("content", [{}])[0].get("text", "")
         check(
             not by_id.get(3, {}).get("result", {}).get("isError") and "记忆库是空的" in empty_text,
@@ -861,15 +1139,45 @@ def selftest(verbose: bool = False) -> tuple[bool, list[str]]:
         res, text = call("episode_save", id="selftest-ep", title="Selftest episode", body="Deploy checklist: verify backup before migration.", keywords="deploy, checklist", lesson="Backup first.")
         check(not res.get("isError") and "selftest-ep" in text, f"episode_save: {text.splitlines()[0]}")
         res, text = call("episode_read", id="selftest-ep")
-        check("# Selftest episode" in text and "Backup first." in text, "episode_read: returns front matter + body")
+        check("# Selftest episode" in text and "Backup first." in text and "状态：active" in text, "episode_read: returns front matter + body")
         res, text = call("episode_search", query="deploy checklist", limit=3)
         check("selftest-ep" in text, "episode_search: finds the saved episode")
+        res, text = call("episode_list")
+        check("selftest-ep" in text and "编号 | 标题 | 时间 | 归属 | 状态" in text, "episode_list: lists active episode with columns")
+        res, text = call(
+            "episode_supersede",
+            old_id="selftest-ep",
+            body="Deploy checklist v2: verify backup and restore before migration.",
+        )
+        check(not res.get("isError") and "取代 selftest-ep" in text, f"episode_supersede: {text.splitlines()[0]}")
+        new_ep_id = ""
+        for row in episodes.list(pathlib.Path(tmp) / "episodes", status="active"):
+            if row["id"] != "selftest-ep" and "Selftest episode" == row["title"]:
+                new_ep_id = row["id"]
+        check(bool(new_ep_id), "episode_supersede: new episode generated with inherited title")
+        res, text = call("episode_read", id="selftest-ep")
+        check(
+            "状态：superseded" in text and f"被替代为 {new_ep_id}" in text and "Backup first." in text,
+            "episode_read: superseded episode still traceable",
+        )
+        res, text = call("episode_search", query="deploy checklist", limit=3)
+        check(new_ep_id in text and "编号：selftest-ep\n" not in text, "episode_search: only active episodes are searched")
+        res, text = call("episode_forget", id=new_ep_id, reason="selftest archive")
+        check(not res.get("isError") and f"已归档卷宗 {new_ep_id}" in text, f"episode_forget: {text}")
+        res, text = call("episode_list")
+        check(new_ep_id not in text and " | selftest-ep | " not in text, "episode_list: default hides archived/superseded")
+        res, text = call("episode_list", status="archived")
+        check(new_ep_id in text and "| archived" in text, "episode_list: status=archived shows archived episode")
+        res, text = call("episode_read", id=new_ep_id)
+        check("状态：archived" in text and "selftest archive" in text, "episode_read: archived episode shows reason")
         res, text = call("memory_remember", text="card 4111 1111 1111 1111 and sk-abcdefghijklmnop123456")
         check(not res.get("isError") and "敏感信息已隐去" in text, "memory_remember: sensitive values redacted")
         res, text = call("memory_search", query="4111 1111", limit=3)
         check("4111 1111" not in text, "memory_search: raw card number never stored")
-        res, text = call("memory_events", limit=50)
-        check("supersede" in text and "add" in text and "已隐去" in text, "memory_events: audit trail present, detail masked")
+        res, text = call("memory_list_events", limit=50)
+        check("supersede" in text and "add" in text and "已隐去" in text, "memory_list_events: audit trail present, detail masked")
+        res, text = call("memory_list_events", kind="supersede")
+        check("supersede" in text and "old_id=" in text and "new_id=" in text, "memory_list_events: episode supersede events recorded")
         bad = json.loads(server.handle_line("{not json"))
         check(bad.get("error", {}).get("code") == -32700, "malformed JSON → -32700")
         bad = json.loads(server.handle_line("[1, 2, 3]"))

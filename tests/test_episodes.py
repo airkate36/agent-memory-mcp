@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import unittest
+from datetime import datetime
+from unittest import mock
 
 from tests.support import TempDirCase
 
@@ -95,9 +97,17 @@ class EpisodeStoreTests(TempDirCase):
 
     def test_generated_id_for_non_ascii_title_and_collision(self):
         fixed = "2026-12-15T04:00:00+00:00"
-        first = episodes.save(None, "部署复盘", "body", episodes_dir=self.episodes_dir, created_at=fixed)
-        self.assertRegex(first["id"], r"^ep-\d{8}-\d{6}-episode$")
-        second = episodes.save(None, "部署复盘", "body", episodes_dir=self.episodes_dir, created_at=fixed)
+        frozen = datetime(2026, 12, 15, 4, 0, 0, tzinfo=episodes.timezone.utc)
+
+        class _FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return frozen.astimezone(tz) if tz is not None else frozen.replace(tzinfo=None)
+
+        with mock.patch.object(episodes, "datetime", _FrozenDatetime):
+            first = episodes.save(None, "部署复盘", "body", episodes_dir=self.episodes_dir, created_at=fixed)
+            self.assertRegex(first["id"], r"^ep-\d{8}-\d{6}-episode$")
+            second = episodes.save(None, "部署复盘", "body", episodes_dir=self.episodes_dir, created_at=fixed)
         self.assertEqual(second["id"], first["id"] + "-2")
         self.assertNotEqual(episodes.read(first["id"], episodes_dir=self.episodes_dir)["body"], "")
         self.assertTrue((self.episodes_dir / f"{second['id']}.md").is_file())
@@ -334,6 +344,142 @@ class EpisodeStoreTests(TempDirCase):
         self.assertIs(episodes.get, episodes.read)
         self.assertIs(episodes.list_episodes, episodes.list)
         self.assertIs(episodes.search_episodes, episodes.search)
+
+    def test_save_defaults_active_and_writes_lifecycle_front_matter(self):
+        saved = episodes.save("life", "Life episode", "body", episodes_dir=self.episodes_dir)
+        self.assertEqual(saved["status"], "active")
+        self.assertEqual(saved["superseded_by"], "")
+        self.assertEqual(saved["superseded_at"], "")
+        self.assertEqual(saved["archive_reason"], "")
+        raw = (self.episodes_dir / "life.md").read_text(encoding="utf-8")
+        for line in ("status: active", "superseded_by:", "superseded_at:", "archive_reason:"):
+            self.assertIn(line, raw)
+
+    def test_legacy_parse_defaults_status_active(self):
+        raw, body = episodes.parse("---\nid: x\ntitle: Old\n---\nbody\n")
+        self.assertNotIn("status", raw)
+        meta = episodes._meta_from(raw, "x", self.episodes_dir / "x.md")
+        self.assertEqual(meta["status"], "active")
+        self.assertEqual(meta["superseded_by"], "")
+        self.assertEqual(meta["superseded_at"], "")
+        self.assertEqual(meta["archive_reason"], "")
+        rendered = episodes.render(meta, body)
+        self.assertIn("status: active", rendered)
+        self.assertIn("superseded_by:", rendered)
+        self.assertIn("superseded_at:", rendered)
+        self.assertIn("archive_reason:", rendered)
+
+    def test_list_default_active_status_filter_and_all(self):
+        episodes.save("a", "Active episode", "active body", episodes_dir=self.episodes_dir)
+        episodes.save("b", "Archived episode", "archived body", episodes_dir=self.episodes_dir)
+        episodes.save("c", "Old episode", "old body", episodes_dir=self.episodes_dir)
+        episodes.archive("b", "done", episodes_dir=self.episodes_dir)
+        episodes.mark_superseded("c", "a", episodes_dir=self.episodes_dir)
+        self.assertEqual([e["id"] for e in episodes.list(self.episodes_dir)], ["a"])
+        self.assertEqual([e["id"] for e in episodes.list(self.episodes_dir, status="archived")], ["b"])
+        self.assertEqual([e["id"] for e in episodes.list(self.episodes_dir, status="superseded")], ["c"])
+        self.assertEqual(sorted(e["id"] for e in episodes.list(self.episodes_dir, status="all")), ["a", "b", "c"])
+        self.assertEqual(sorted(e["id"] for e in episodes.list(self.episodes_dir, status=None)), ["a", "b", "c"])
+        self.assertEqual(sorted(e["id"] for e in episodes.list(self.episodes_dir, status=["archived", "superseded"])), ["b", "c"])
+        with self.assertRaises(ValueError):
+            episodes.list(self.episodes_dir, status="bogus")
+
+    def test_search_only_returns_active(self):
+        episodes.save("a1", "Migration plan", "migrate database carefully", episodes_dir=self.episodes_dir)
+        episodes.save("a2", "Migration plan", "migrate database carefully", episodes_dir=self.episodes_dir)
+        episodes.save("a3", "Migration plan", "migrate database carefully", episodes_dir=self.episodes_dir)
+        episodes.archive("a2", "obsolete", episodes_dir=self.episodes_dir)
+        episodes.mark_superseded("a3", "a1", episodes_dir=self.episodes_dir)
+        ids = [e["id"] for _, e in episodes.search("migration plan database", episodes_dir=self.episodes_dir, limit=10)]
+        self.assertEqual(ids, ["a1"])
+
+    def test_archive_sets_fields_keeps_body_and_logs_event(self):
+        episodes.save("arc", "Archive me", "body to keep", episodes_dir=self.episodes_dir, lesson="lesson kept")
+        updated = episodes.archive("arc", " outdated ", episodes_dir=self.episodes_dir)
+        self.assertEqual(updated["status"], "archived")
+        self.assertEqual(updated["archive_reason"], "outdated")
+        self.assertEqual(updated["superseded_by"], "")
+        self.assertEqual(updated["superseded_at"], "")
+        self.assertEqual(updated["body"].rstrip("\n"), "body to keep")
+        self.assertEqual(updated["lesson"], "lesson kept")
+        raw = (self.episodes_dir / "arc.md").read_text(encoding="utf-8")
+        self.assertIn("status: archived", raw)
+        self.assertIn("archive_reason: outdated", raw)
+        self.assertIn("body to keep", raw)
+        with self.assertRaises(ValueError):
+            episodes.archive("arc", "again", episodes_dir=self.episodes_dir)
+        self.assertIsNone(episodes.archive("nope", episodes_dir=self.episodes_dir))
+        rows = events.read(self.events_path)
+        self.assertEqual(rows[-1]["kind"], "status")
+        self.assertEqual(rows[-1]["source"], "episode")
+        self.assertEqual(rows[-1]["detail"], {"episode": "arc", "status": "archived", "reason": "outdated"})
+
+    def test_archive_redacts_reason(self):
+        episodes.save("arc2", "Archive secret", "body", episodes_dir=self.episodes_dir)
+        updated = episodes.archive("arc2", "token sk-abcdefghijklmnop123456 leaked", episodes_dir=self.episodes_dir)
+        self.assertNotIn("sk-abcdefghijklmnop123456", updated["archive_reason"])
+        self.assertIn("《已隐去：密钥》", updated["archive_reason"])
+        raw = (self.episodes_dir / "arc2.md").read_text(encoding="utf-8")
+        self.assertNotIn("sk-abcdefghijklmnop123456", raw)
+        self.assertNotIn("sk-abcdefghijklmnop123456", self.events_path.read_text(encoding="utf-8"))
+
+    def test_mark_superseded_fields_validation_and_event(self):
+        episodes.save("old", "Old", "old body", episodes_dir=self.episodes_dir, lesson="old lesson")
+        episodes.save("new", "New", "new body", episodes_dir=self.episodes_dir)
+        updated = episodes.mark_superseded("old", "new", at="2026-12-15T00:00:00+00:00", episodes_dir=self.episodes_dir)
+        self.assertEqual(updated["status"], "superseded")
+        self.assertEqual(updated["superseded_by"], "new")
+        self.assertEqual(updated["superseded_at"], "2026-12-15T00:00:00+00:00")
+        self.assertEqual(updated["archive_reason"], "")
+        self.assertEqual(updated["body"].rstrip("\n"), "old body")
+        self.assertEqual(updated["lesson"], "old lesson")
+        with self.assertRaises(ValueError):
+            episodes.mark_superseded("old", "new", episodes_dir=self.episodes_dir)
+        with self.assertRaises(ValueError):
+            episodes.mark_superseded("new", "new", episodes_dir=self.episodes_dir)
+        with self.assertRaises(ValueError):
+            episodes.mark_superseded("new", "missing", episodes_dir=self.episodes_dir)
+        with self.assertRaises(ValueError):
+            episodes.mark_superseded("new", "../evil", episodes_dir=self.episodes_dir)
+        self.assertIsNone(episodes.mark_superseded("missing", "new", episodes_dir=self.episodes_dir))
+        self.assertEqual(episodes.read("new", episodes_dir=self.episodes_dir)["status"], "active")
+        rows = events.read(self.events_path)
+        self.assertEqual(rows[-1]["kind"], "supersede")
+        self.assertEqual(rows[-1]["detail"], {"episode": "old", "old_id": "old", "new_id": "new"})
+
+    def test_overwrite_resets_lifecycle_fields(self):
+        episodes.save("ow", "First", "first body", episodes_dir=self.episodes_dir)
+        episodes.save("rep", "Replacement", "rep body", episodes_dir=self.episodes_dir)
+        episodes.mark_superseded("ow", "rep", episodes_dir=self.episodes_dir)
+        episodes.save("arc", "Arch", "arc body", episodes_dir=self.episodes_dir)
+        episodes.archive("arc", "old reason", episodes_dir=self.episodes_dir)
+        overwritten = episodes.save("ow", "Second life", "second body", episodes_dir=self.episodes_dir)
+        self.assertEqual(overwritten["status"], "active")
+        self.assertEqual(overwritten["superseded_by"], "")
+        self.assertEqual(overwritten["superseded_at"], "")
+        self.assertEqual(overwritten["archive_reason"], "")
+        self.assertEqual(sorted(e["id"] for e in episodes.list(self.episodes_dir)), ["ow", "rep"])
+        self.assertEqual([e["id"] for e in episodes.list(self.episodes_dir, status="superseded")], [])
+        reoverwritten = episodes.save("arc", "Arch v2", "new arc body", episodes_dir=self.episodes_dir)
+        self.assertEqual(reoverwritten["status"], "active")
+        self.assertEqual(reoverwritten["archive_reason"], "")
+        rearchived = episodes.archive("arc", "second reason", episodes_dir=self.episodes_dir)
+        self.assertEqual(rearchived["status"], "archived")
+        self.assertEqual(rearchived["archive_reason"], "second reason")
+
+    def test_lifecycle_fields_redacted_on_read(self):
+        episodes.save("sec", "Secret title", "body", episodes_dir=self.episodes_dir)
+        episodes.save("sec2", "Other", "other body", episodes_dir=self.episodes_dir)
+        episodes.mark_superseded("sec", "sec2", episodes_dir=self.episodes_dir)
+        manual = (self.episodes_dir / "sec.md").read_text(encoding="utf-8").replace(
+            "archive_reason: ", "archive_reason: sk-abcdefghijklmnop123456"
+        )
+        (self.episodes_dir / "sec.md").write_text(manual, encoding="utf-8", newline="\n")
+        loaded = episodes.read("sec", episodes_dir=self.episodes_dir)
+        self.assertNotIn("sk-abcdefghijklmnop123456", loaded["archive_reason"])
+        self.assertIn("《已隐去：密钥》", loaded["archive_reason"])
+        rows = episodes.list(self.episodes_dir, status="all")
+        self.assertNotIn("sk-abcdefghijklmnop123456", str(rows))
 
 
 if __name__ == "__main__":

@@ -13,11 +13,16 @@ An episode is one curated conclusion written to
     keywords: deploy, rollback, 回滚
     sources: 12, 15
     lesson: 回滚前先确认旧版本产物仍可拉取
+    status: active
+    superseded_by:
+    superseded_at:
+    archive_reason:
     ---
 
     Body markdown ...
 
-Public API: :func:`save`, :func:`read`, :func:`list`, :func:`search`
+Public API: :func:`save`, :func:`read`, :func:`list`, :func:`search`,
+:func:`archive`, :func:`mark_superseded`
 (aliases: ``create``, ``get``, ``list_episodes``, ``search_episodes``).
 ``list`` intentionally shadows the builtin inside this module at runtime;
 internal code therefore avoids the builtin entirely.
@@ -44,11 +49,18 @@ Design choices
   lesson, weighted by ``importance``; ``owner``/``agent_id`` filters are exact.
 * Dates: ``created_at`` is an ISO-8601 string; when omitted the current local
   time with UTC offset is written.
+* **Lifecycle**: ``status`` is ``active`` / ``archived`` / ``superseded``.
+  Older files without these fields are read as ``active``.  Archived and
+  superseded episodes keep their file and body for traceability but are
+  excluded from :func:`search` and from the default :func:`list`.
+  Overwriting an id with :func:`save` resets it to ``active`` and clears the
+  supersede/archive fields.
 """
 
 from __future__ import annotations
 
 import math
+import os
 import pathlib
 import re
 from datetime import datetime, timezone
@@ -75,12 +87,25 @@ _FRONT_KEYS = (
     "keywords",
     "sources",
     "lesson",
+    "status",
+    "superseded_by",
+    "superseded_at",
+    "archive_reason",
 )
+#: Episode lifecycle statuses stored in front matter.
+STATUSES = ("active", "archived", "superseded")
+#: Status filter values accepted by :func:`list` (``all`` disables filtering).
+LIST_STATUSES = STATUSES + ("all",)
 _NON_STR_SEQ = (tuple, set, frozenset)
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _normalize_status(value) -> str:
+    name = str(value or "").strip().lower()
+    return name or "active"
 
 
 def slugify(text: str) -> str:
@@ -207,6 +232,10 @@ def _meta_from(raw: dict, episode_id: str, path: pathlib.Path | None = None) -> 
         "keywords": keywords,
         "sources": _as_int_list(raw.get("sources")),
         "lesson": sensitive.redact(str(raw.get("lesson") or ""))[0],
+        "status": _normalize_status(raw.get("status")),
+        "superseded_by": str(raw.get("superseded_by") or "").strip(),
+        "superseded_at": str(raw.get("superseded_at") or "").strip(),
+        "archive_reason": sensitive.redact(str(raw.get("archive_reason") or ""))[0],
         "path": str(path) if path is not None else "",
     }
 
@@ -229,6 +258,8 @@ def render(meta: dict, body: str) -> str:
             value = ", ".join(str(i) for i in _as_int_list(value))
         elif key == "importance":
             value = _as_float(value, 0.5)
+        elif key == "status":
+            value = _normalize_status(value)
         lines.append(f"{key}: {_quote(value)}")
     lines.append("---")
     lines.append("")
@@ -286,6 +317,59 @@ def _generate_id(directory: pathlib.Path, title: str) -> str:
         eid = f"{base}-{n}"
         n += 1
     return eid
+
+
+def _event_path(episodes_dir=None, events_path=None) -> pathlib.Path:
+    if events_path is not None:
+        return pathlib.Path(events_path)
+    if episodes_dir is None:
+        return config.events_path()
+    return _episode_dir(episodes_dir).parent / "events.jsonl"
+
+
+def _log_event(kind: str, detail: dict, *, episodes_dir=None, events_path=None) -> None:
+    """Best-effort audit event for episode lifecycle changes."""
+    try:
+        from . import events as _events
+
+        _events.log(
+            kind,
+            ids=[],
+            by="agent",
+            source="episode",
+            detail=detail,
+            path=_event_path(episodes_dir, events_path),
+        )
+    except Exception:  # noqa: BLE001 - audit is best-effort
+        pass
+
+
+def _write_file(p: pathlib.Path, meta: dict, body: str) -> None:
+    """Write rendered episode atomically (temp file in the same directory)."""
+    text = render(meta, body)
+    tmp = p.with_name(p.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8", newline="\n")
+        os.replace(tmp, p)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _load_for_update(episode_id, episodes_dir=None) -> tuple[pathlib.Path, dict] | None:
+    eid = str(episode_id or "").strip()
+    if not _valid_id(eid):
+        return None
+    p = _episode_dir(episodes_dir) / f"{eid}.md"
+    if not p.is_file():
+        return None
+    loaded = _load_file(p)
+    if loaded is None:
+        return None
+    return p, _public(loaded)
 
 
 def save(
@@ -361,8 +445,7 @@ def save(
         "lesson": lesson_clean,
     }
     p = directory / f"{eid}.md"
-    text = render(meta, body_clean)
-    p.write_text(text, encoding="utf-8", newline="\n")
+    _write_file(p, meta, body_clean)
     if record_event:
         try:
             from . import events as _events
@@ -410,15 +493,144 @@ def read(episode_id: str, episodes_dir=None) -> dict | None:
     return _public(meta) if meta is not None else None
 
 
-def list(episodes_dir=None) -> list[dict]:
-    """All readable episodes, newest first (invalid/unreadable files skipped)."""
+def list(episodes_dir=None, status="active") -> list[dict]:
+    """Readable episodes, newest first (invalid/unreadable files skipped).
+
+    ``status`` defaults to ``"active"`` so archived/superseded episodes are
+    hidden unless explicitly requested.  Accepts one of ``active`` /
+    ``archived`` / ``superseded`` / ``all`` (or a sequence of statuses);
+    ``None`` / ``"all"`` disables filtering.
+    """
+    if status is None:
+        wanted = None
+    elif isinstance(status, str):
+        name = status.strip().lower()
+        if name in ("", "all"):
+            wanted = None
+        else:
+            names = [part.strip() for part in name.split(",") if part.strip()]
+            invalid = [part for part in names if part not in STATUSES and part != "all"]
+            if invalid:
+                raise ValueError(
+                    f"unknown episode status: {invalid[0]!r} "
+                    f"(expected {'/'.join(LIST_STATUSES)})"
+                )
+            wanted = None if "all" in names else frozenset(names)
+    elif is_sequence(status):
+        names = [str(part).strip().lower() for part in status if str(part).strip()]
+        invalid = [part for part in names if part not in STATUSES and part != "all"]
+        if invalid:
+            raise ValueError(
+                f"unknown episode status: {invalid[0]!r} "
+                f"(expected {'/'.join(LIST_STATUSES)})"
+            )
+        wanted = None if not names or "all" in names else frozenset(names)
+    else:
+        raise ValueError("status must be a string or a sequence of statuses")
     items: list[dict] = []
     for p in _episode_files(episodes_dir):
         meta = _load_file(p)
-        if meta is not None:
-            items.append(_public(meta))
+        if meta is None:
+            continue
+        if wanted is not None and _normalize_status(meta.get("status")) not in wanted:
+            continue
+        items.append(_public(meta))
     items.sort(key=lambda m: (m.get("created_at", ""), m.get("id", "")), reverse=True)
     return items
+
+
+def archive(
+    episode_id: str,
+    reason: str = "",
+    *,
+    episodes_dir=None,
+    record_event: bool = True,
+    events_path=None,
+) -> dict | None:
+    """Archive an active episode (soft delete: body and file are kept).
+
+    Returns the updated episode, or ``None`` when the id does not exist.
+    Raises :class:`ValueError` when the episode is not ``active``.
+    """
+    found = _load_for_update(episode_id, episodes_dir)
+    if found is None:
+        return None
+    p, meta = found
+    current = _normalize_status(meta.get("status"))
+    if current != "active":
+        raise ValueError(f"only active episodes can be archived (status={current})")
+    reason_clean = sensitive.redact(str(reason or ""))[0].strip()[:200]
+    meta.update(
+        status="archived",
+        archive_reason=reason_clean,
+        superseded_by="",
+        superseded_at="",
+    )
+    _write_file(p, meta, str(meta.get("body", "")))
+    if record_event:
+        _log_event(
+            "status",
+            {
+                "episode": p.stem,
+                "status": "archived",
+                "reason": reason_clean,
+            },
+            episodes_dir=episodes_dir,
+            events_path=events_path,
+        )
+    # The write already succeeded atomically; a concurrent edit/delete between
+    # write and reload must not make callers roll back as if it had failed.
+    return read(p.stem, episodes_dir=episodes_dir) or meta
+
+
+def mark_superseded(
+    episode_id: str,
+    new_id: str,
+    *,
+    at: str | None = None,
+    episodes_dir=None,
+    record_event: bool = True,
+    events_path=None,
+) -> dict | None:
+    """Mark an active episode as superseded by ``new_id`` (file/body kept).
+
+    Returns the updated episode, or ``None`` when ``episode_id`` does not
+    exist.  Raises :class:`ValueError` when the old episode is not ``active``,
+    when ``new_id`` is invalid, or when the replacement file does not exist.
+    """
+    found = _load_for_update(episode_id, episodes_dir)
+    if found is None:
+        return None
+    p, meta = found
+    current = _normalize_status(meta.get("status"))
+    if current != "active":
+        raise ValueError(f"only active episodes can be superseded (status={current})")
+    target = str(new_id or "").strip()
+    if not _valid_id(target) or target == meta.get("id"):
+        raise ValueError(f"invalid replacement episode id: {new_id!r}")
+    directory = _episode_dir(episodes_dir)
+    if not (directory / f"{target}.md").is_file():
+        raise ValueError(f"replacement episode not found: {target}")
+    stamp = str(at).strip() if at else _now_iso()
+    meta.update(
+        status="superseded",
+        superseded_by=target,
+        superseded_at=stamp,
+        archive_reason="",
+    )
+    _write_file(p, meta, str(meta.get("body", "")))
+    if record_event:
+        _log_event(
+            "supersede",
+            {
+                "episode": p.stem,
+                "old_id": p.stem,
+                "new_id": target,
+            },
+            episodes_dir=episodes_dir,
+            events_path=events_path,
+        )
+    return read(p.stem, episodes_dir=episodes_dir) or meta
 
 
 def search(
@@ -435,7 +647,7 @@ def search(
     Returns ``[(score, episode), ...]`` best first.  ``owner`` / ``agent_id``
     are exact-match filters applied before scoring.
     """
-    episodes = list(episodes_dir)
+    episodes = list(episodes_dir, status="active")
     if owner is not None:
         episodes = [e for e in episodes if e.get("owner") == owner]
     if agent_id is not None:

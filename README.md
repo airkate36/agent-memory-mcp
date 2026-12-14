@@ -14,7 +14,7 @@ audited — all inside SQLite and plain Markdown files on your own machine.
 
 - Pure Python standard library (`sqlite3`, `json`, `pathlib`, …), Python ≥ 3.10, **zero third-party runtime dependencies**.
 - JSON-RPC over stdin/stdout, protocol `2024-11-05`, server name `agent-memory-mcp`.
-- **9 MCP tools**: 6 impression tools + 3 episode tools.
+- **12 MCP tools**: 6 impression tools + 6 episode tools.
 - Messages are stored verbatim; sensitive numbers/keys are masked before impressions and episodes are written.
 - No network code, no telemetry, no cloud, no vector database.
 
@@ -41,7 +41,7 @@ independent sources of truth**:
 All three layers are **sources of truth**; they do not derive from each other. The append-only
 event log (`events.jsonl`) records changes for auditability.
 
-The MCP surface intentionally covers **impressions (6 tools) and episodes (3 tools)** only. A
+The MCP surface intentionally covers **impressions (6 tools) and episodes (6 tools)** only. A
 host application that wants to record the raw conversation can call the library API directly
 (`store.add_message(...)` / `store.recent_messages(...)`) or use the `messages` table.
 
@@ -49,7 +49,7 @@ host application that wants to record the raw conversation can call the library 
 
 ```mermaid
 flowchart LR
-    Client["MCP client<br/>Claude Code · Codex · custom agent"] -->|"JSON-RPC / stdio<br/>9 tools"| Server["agent-memory-mcp"]
+    Client["MCP client<br/>Claude Code · Codex · custom agent"] -->|"JSON-RPC / stdio<br/>12 tools"| Server["agent-memory-mcp"]
     Server --> DB[("memory.db<br/>messages + impressions")]
     Server --> Episodes["episodes/*.md"]
     Server --> Events["events.jsonl<br/>append-only audit log"]
@@ -170,18 +170,21 @@ the repository root to `PYTHONPATH` (or start in the repository directory). The 
 | `memory_remember` | `text` (required), `keywords` (comma-separated or array), `importance` (0.05–1, default 0.8) | Mask → split → deduplicate → insert. Long text is split into at most 3 rows (≤40 chars each); overflow is reported, not silently dropped. |
 | `memory_forget` | `id`, `reason` (optional) | Soft delete: mark `archived`; text stays for audit but is no longer recalled. |
 | `memory_supersede` | `old_id`, `text`, `keywords`, `importance` | Insert a new memory and mark the old one `superseded`, with `superseded_by` pointing to the new id. Old must be `active`/`faded`; duplicate new text leaves old unchanged; failure rolls back. |
-| `memory_events` | `limit` (default 20, 1–200), `kind`, `id` | Recent audit events; text/title/from/to are masked on output and before writing to `events.jsonl`. |
+| `memory_list_events` | `limit` (default 20, 1–200), `kind`, `id` | Recent audit events (including episode saves, supersedes and archives); text/title/from/to are masked on output and before writing to `events.jsonl`. |
 
 `min_score` (default 0.5) exists for evaluation/debugging and is intentionally not part of the
 public tool schema.
 
-**Episodes (3)**
+**Episodes (6)**
 
 | Tool | Key arguments | Behavior |
 | --- | --- | --- |
 | `episode_save` | `title` (required), `body` (required), `id`, `keywords`, `lesson` | Write or overwrite `episodes/<id>.md`; without `id` generates `ep-<date>-<time>-<slug>`. Masks title/body/lesson/keywords before writing. |
-| `episode_read` | `id` | Return metadata and body; masks fields on read, including manually edited Markdown. |
-| `episode_search` | `query` (required), `limit` (default 5, 1–20) | Bigram search over title + body + lesson; returns score, 120-char snippet, lesson (all masked). |
+| `episode_read` | `id` | Return metadata and body, including a `状态` line (`active` / `archived` / `superseded`, with `被替代为 <new_id>` when superseded); archived and superseded episodes stay readable and traceable. Masks fields on read, including manually edited Markdown. |
+| `episode_search` | `query` (required), `limit` (default 5, 1–20) | Bigram search over title + body + lesson of **active** episodes only; returns score, 120-char snippet, lesson (all masked). |
+| `episode_list` | `status` (default `active`; `active` / `archived` / `superseded` / `all`), `limit` (default 20, 1–100) | List readable episodes as `编号 \| 标题 \| 时间 \| 归属 \| 状态`; respects the owner read gate. |
+| `episode_forget` | `id` (required), `reason` (optional) | Soft archive: mark an `active` episode `archived` with `archive_reason`; body and file are kept, it is no longer searched. Already archived/superseded episodes return a hint. Respects the owner read gate. |
+| `episode_supersede` | `old_id`, `body` (required), `title`, `keywords`, `lesson`, `importance` | Create a new episode (new id, owned by `operator`, `active`) and mark the old one `superseded` with `superseded_by`/`superseded_at`. `title`, `keywords`, `lesson`, `importance` are inherited from the old episode when omitted; the old must be `active` and readable. Logs a `supersede` event with both ids; on failure the new file is rolled back and the old stays `active`. |
 
 Protocol behavior: `initialize`, `notifications/initialized`, `ping`, `tools/list`,
 `tools/call`; notifications without `id` get no response. Invalid JSON returns `-32700`; a valid
@@ -196,8 +199,9 @@ removes it afterwards.
   and logs go to stderr.
 - **Read gate**: MCP returns only `owner == "operator"` impressions and episodes by default;
   `memory_search`, `memory_read`, `memory_supersede`, `memory_forget`, `episode_read` and
-  `episode_search` all respect it. `AGENT_MEMORY_READ_AGENT=1` opens it.
-  `memory_events` is not owner-filtered (event stream is visible as a whole).
+  `episode_search`, `episode_list`, `episode_forget` and `episode_supersede` all respect it.
+  `AGENT_MEMORY_READ_AGENT=1` opens it. `memory_list_events` is not owner-filtered (event stream
+  is visible as a whole).
 - **Write ownership**: MCP and CLI writes to `impressions` and `episodes` always use
   `owner = "operator"`. Other owners are available only through the library API
   (`api.remember(owner=...)`, `store.add_impression(owner=...)`, `episodes.save(owner=...)`).
@@ -235,11 +239,14 @@ This is lexical retrieval (bigrams + keywords + FTS), not embeddings.
 - Text longer than 3 × 40 characters is not all stored; the response reports the remainder.
 - Sensitive-info detection is regex-based (Luhn card numbers, IDs, `sk-` keys, private-key blocks,
   password/code contexts); it will not catch every free-form secret.
-- `memory_events` is not owner-filtered; text/title snippets are masked, but timestamps and counts
+- `memory_list_events` is not owner-filtered; text/title snippets are masked, but timestamps and counts
   remain visible.
 - Single-process local SQLite; no multi-process write coordination, encryption, or server auth.
-- Episodes are plain Markdown with small front matter; manually edited files are readable, but you
-  are responsible for keeping the format parseable (malformed lines are skipped, not fatal).
+- Episodes are plain Markdown with small front matter (including lifecycle fields `status`,
+  `superseded_by`, `superseded_at`, `archive_reason`; files without them are treated as `active`).
+  Archived/superseded episodes are hidden from default lists and search but kept on disk for
+  traceability; manually edited files remain readable, but you are responsible for keeping the
+  format parseable (malformed lines are skipped, not fatal).
 
 ## Tests
 

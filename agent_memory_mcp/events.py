@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import time
 from datetime import datetime, timezone
 
@@ -54,6 +55,14 @@ DEFAULT_LIMIT = 1000
 READ_CAP = 5000
 #: Max length of the ``note`` field.
 NOTE_MAX = 200
+
+#: Structural episode-id fields in ``detail`` whose generated ids are kept
+#: verbatim.  A generated id (``ep-20261215-065032-slug``) looks like a card
+#: number to the secret detector because of its timestamp; redacting it would
+#: break traceability.  Anything not matching the generated-id grammar still
+#: goes through full redaction.
+PLAIN_DETAIL_KEYS = frozenset({"episode", "old_id", "new_id"})
+_PLAIN_ID_RE = re.compile(r"^ep-\d{8}-\d{6}-[A-Za-z0-9._-]{1,160}$")
 
 
 def _now_fields() -> tuple[str, int]:
@@ -124,6 +133,13 @@ def log(
     clean_detail: dict = {}
     if isinstance(detail, dict):
         for key, value in detail.items():
+            if (
+                key in PLAIN_DETAIL_KEYS
+                and isinstance(value, str)
+                and _PLAIN_ID_RE.match(value)
+            ):
+                clean_detail[str(key)] = value
+                continue
             value = _sanitize_value(value)
             try:
                 json.dumps(value, ensure_ascii=False, default=str)

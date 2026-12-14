@@ -9,7 +9,7 @@
 | --- | --- | --- | --- |
 | 对话层 | SQLite `messages(id, session, role, content, created_at)` | 原始对话，逐字、不打码、不切分 | `store.add_message` |
 | 印象层 | SQLite `impressions` | 提炼后的一条条事实/结论，可有状态与取代关系 | `store.add_impression` / `api.remember` |
-| 卷宗层 | `episodes/<id>.md` | 长文结论、复盘、经验；Markdown 文件即真源 | `episodes.save` / `episode_save` |
+| 卷宗层 | `episodes/<id>.md` | 长文结论、复盘、经验；Markdown 文件即真源 | `episodes.save` / `episode_save`；`episodes.archive` / `mark_superseded`（MCP：`episode_forget` / `episode_supersede`） |
 
 另有 `events.jsonl`（只追加的变更流水）与可选的 `synonyms.json`。事件流水不是记忆真源，
 丢失事件不影响已有条目本身，但会失去审计轨迹。
@@ -22,13 +22,16 @@
    `sensitive.redact`；`messages` 例外，它是逐字真源，不经打码（宿主若需隐私保证，应在调用
    `add_message` 前决定是否写入）。
 3. **写入留痕**：印象新增（`add`）、状态变化（`status`）、关键词/归属修改（`keywords`/`owner`）、
-   取代（`supersede`）、撤销取代（`restore`）、卷宗保存（`slot`）各写一条事件；日志写入失败被吞掉，
-绝不让业务写失败。事件 `detail` 的 `text`/`title`/`from`/`to` 在渲染时统一显示为 `（已隐去）`。
+   取代（`supersede`）、撤销取代（`restore`）、卷宗保存（`slot`）、卷宗归档（`status`，detail 带
+   `episode`/`status=archived`/`reason`）与卷宗被取代（`supersede`，detail 带旧/新 id）各写一条事件；
+   日志写入失败被吞掉，绝不让业务写失败。事件 `detail` 的 `text`/`title`/`from`/`to` 在渲染时统一显示为
+   `（已隐去）`，卷宗生命周期事件的 id 字段保留以便追溯。
 4. **默认只看 `operator`**：MCP 读工具在 `AGENT_MEMORY_READ_AGENT` 未打开时只接受
    `owner == "operator"` 的印象与卷宗；MCP/CLI 写侧固定为 `operator`。库 API 保留
    `owner=` 参数给宿主写入别的 owner（例如 `agent`），读侧闸负责隔离。
 5. **旧条永不物理删除**：`archived`（软删）、`superseded`（被取代）、`merged`（被合并）都保留原文
-   与外键，只是不参与召回；`restore`/`undo`/重新激活是显式操作。
+   与外键，只是不参与召回；`restore`/`undo`/重新激活是显式操作。卷宗同理：归档/被取代不删正文
+   与文件，不再进入默认列表或检索，但 `episode_read` 仍可追溯。
 6. **取代链同 agent**：`old_id` 与 `new_id` 必须属于同一 `agent_id`，旧条必须 `active` 或
    `faded`；一个旧条只能指向一个取代者，已指向别处的新旧关系不能静默改指向。
 7. **只有可见状态参与召回**：`load_impressions` 默认只取 `status = 'active'`；`faded` 可被
@@ -115,13 +118,20 @@ importance: 0.8
 keywords: 关键词一, 关键词二
 sources: 3, 7
 lesson: 一句话结论
+status: active
+superseded_by:
+superseded_at:
+archive_reason:
 ---
 
 正文（Markdown）
 ```
 
 - front matter 是简单 `key: value` 行，值做单行归一化；`keywords` 存为逗号分隔字符串，读取时
-  再拆成列表；`sources` 为印象 id 列表（CLI 保存时为空）。
+  再拆成列表；`sources` 为印象 id 列表（CLI 保存时为空）；`status` 取 `active` / `archived` /
+  `superseded`，缺省按 `active` 读取（旧文件无生命周期字段仍可读；手工写入的未知值原样保留、
+  不匹配任何状态过滤）；`superseded_by` /
+  `superseded_at` / `archive_reason` 为生命周期附加字段。
 - `id` 只允许 `[A-Za-z0-9._-]+`，且不能是 `.` 或 `..`，也不能是 Windows 保留设备名
   （`CON`/`PRN`/`AUX`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`，大小写不敏感；带扩展名如
   `CON.txt` 取首个点前的主名同样拒绝）。显式传已有 id 即覆盖，未给 `created_at` 时保留原创建时间；
@@ -132,8 +142,23 @@ lesson: 一句话结论
 - `episodes.list` 是模块级函数名（有意保持与任务接口一致，但会遮蔽内建 `list`），内部实现一律
   避开内建名，调用方用 `episodes.list()`；读坏文件只跳过，不让列表/检索失败。
 - `episodes.search` 复用印象层的 `recall`：把标题、正文、结论拼成伪文档，`weight` 取
-  `importance`，默认门槛 0.3，返回 `(score, episode)`，读侧闸同样作用于 `episode_search`。
-- 保存卷宗时另写一条 `slot` 事件（`ids = sources`，`detail.episode = id`）；该事件是审计流水，
+  `importance`，默认门槛 0.3，返回 `(score, episode)`；只检索 `status == active` 的卷宗，
+  `archived` / `superseded` 不参与检索，读侧闸同样作用于 `episode_search`。
+- `episodes.list(status="active")` 默认只返回 active，`status` 支持 `active` / `archived` /
+  `superseded` / `all`（或状态序列），按创建时间倒序；MCP 的 `episode_list` 与 `episode_search`
+  都受读侧闸约束。
+- `episodes.archive(id, reason)` 把 active 卷宗标为 `archived` 并写入 `archive_reason`（脱敏后最多
+  200 字），保留正文与文件；`episodes.mark_superseded(old_id, new_id, at?)` 要求旧卷宗 active、
+  新 id 合法且对应文件存在，写入 `superseded_by` / `superseded_at`，清掉 `archive_reason`。
+  两者对非 active 旧卷宗抛 `ValueError`。`episodes.save` 覆盖同名文件时生命周期字段复位为
+  active 并清空 `superseded_by`/`superseded_at`/`archive_reason`。
+- `episode_forget` 只归档 active 且可读（owner 读闸）的卷宗，已归档/已取代返回提示；
+  `episode_supersede(old_id, body, title?, keywords?, lesson?, importance?)` 先校验旧卷宗 active
+  且可读，再以 `episodes.save` 生成新 id 的新卷宗（未给的 title 沿用旧标题，keywords/lesson/
+  importance 继承旧值；新卷宗 owner 固定 operator、agent_id default），保存后调用
+  `mark_superseded`；若标记失败则删除刚生成的新文件，旧卷宗保持 active，不写半截状态。
+- 保存卷宗时另写一条 `slot` 事件（`ids = sources`，`detail.episode = id`）；归档另写 `status`
+  事件，取代另写 `supersede` 事件（`detail` 含 `old_id`/`new_id`）。这些事件是审计流水，
   不是卷宗内容的一部分。
 
 ## 6. 事件流水
@@ -148,6 +173,8 @@ lesson: 一句话结论
 - `read(limit)` 返回最旧到最新的最近 N 条；`tail(limit, imp_id, kind)` 可按条目与类型过滤；
   `history(imp_id)` 是该条目的完整轨迹（含 supersede 记录）。`render` 把 `detail` 中的
   `text`/`title`/`from`/`to` 显示为 `（已隐去）`，其他字段（如 `owner`/`superseded_by`/`source`）保留。
+- 事件流水里的卷宗 id 字段（`episode`/`old_id`/`new_id`）当且仅当形如自动生成的
+  `ep-<YYYYMMDD>-<HHMMSS>-<slug>` 时跳过打码，避免日期段被误伤；其余值仍按密钥/卡号规则脱敏。
 - `note` 截断到 200 字符。事件落盘失败不会回滚任何数据库写入（记录与业务提交不是分布式事务）。
 
 ## 7. MCP 层
@@ -165,13 +192,17 @@ lesson: 一句话结论
   高级参数（README 有说明），客户端不会因为 schema 不含它们而无法调用。
 - 读侧闸实现：`MemoryServer.gate_open` 先看构造参数 `read_agent`（测试用），否则 `config.read_agent()`
   每次读环境变量。`_visible_owners()` 返回 `None`（全开）或 `("operator",)`；`_owner_ok` 检查
-  单条记录的 owner。`memory_forget`/`memory_supersede`/`episode_read` 先用 `_check_owner` 拒绝
-  不可见条目；`memory_search`/`episode_search` 在查询层过滤。
+  单条记录的 owner。`memory_forget`/`memory_supersede`/`episode_read`/`episode_list`/
+  `episode_forget`/`episode_supersede` 先用 `_check_owner` 拒绝不可见条目；
+  `memory_search`/`episode_search` 在查询层过滤。
 - `memory_supersede` 流程：先校验旧条存在、可读、`active/faded`；记录当前最大 id；用
   `api.remember` 写入新内容（可能拆成多条）；取 `id > before` 的新行；调用
   `supersede.mark(old_id, 第一条新 id)`；若 mark 失败，把本次写入的新行全部标 `archived` 并返回错误。
   新内容与已有条目重复（写入 0 条）时不触碰旧条。
 - 卷宗 MCP 写侧固定 `owner="operator"`、`agent_id="default"`；打码摘要来自 `episodes.save` 的返回。
+- `memory_list_events` 取代旧名 `memory_events`（不保留别名）；`episode_read` 输出「状态」行，
+  被取代时附 `被替代为 <new_id>`。MCP 工具总计 12 个：6 个印象工具 + 6 个卷宗工具
+  （`episode_save`/`episode_read`/`episode_search`/`episode_list`/`episode_forget`/`episode_supersede`）。
 
 ## 8. 配置
 

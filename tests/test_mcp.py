@@ -19,10 +19,13 @@ EXPECTED_TOOLS = {
     "memory_remember",
     "memory_forget",
     "memory_supersede",
-    "memory_events",
+    "memory_list_events",
     "episode_save",
     "episode_read",
     "episode_search",
+    "episode_list",
+    "episode_forget",
+    "episode_supersede",
 }
 
 
@@ -58,14 +61,14 @@ class ProtocolTests(McpTestBase):
         result = resp["result"]
         self.assertEqual(result["protocolVersion"], mcp_server.PROTOCOL_VERSION)
         self.assertEqual(result["serverInfo"]["name"], "agent-memory-mcp")
-        self.assertEqual(result["serverInfo"]["version"], "0.1.0")
+        self.assertEqual(result["serverInfo"]["version"], "0.2.0")
         self.assertEqual(result["capabilities"], {"tools": {}})
 
     def test_tools_list(self):
         srv = self.make_server()
         tools = self.rpc(srv, "tools/list")["result"]["tools"]
         self.assertEqual({t["name"] for t in tools}, EXPECTED_TOOLS)
-        self.assertEqual(len(tools), 9)
+        self.assertEqual(len(tools), 12)
         for tool in tools:
             self.assertTrue(tool["description"])
             self.assertEqual(tool["inputSchema"]["type"], "object")
@@ -77,11 +80,18 @@ class ProtocolTests(McpTestBase):
         self.assertEqual(by_name["memory_forget"]["inputSchema"]["required"], ["id"])
         self.assertEqual(by_name["memory_supersede"]["inputSchema"]["required"], ["old_id", "text"])
         self.assertEqual(by_name["episode_save"]["inputSchema"]["required"], ["title", "body"])
-        self.assertEqual(by_name["episode_save"]["inputSchema"]["required"], ["title", "body"])
         self.assertEqual(by_name["episode_read"]["inputSchema"]["required"], ["id"])
         self.assertEqual(by_name["episode_search"]["inputSchema"]["required"], ["query"])
-        self.assertNotIn("required", by_name["memory_events"]["inputSchema"])
-        events_schema = by_name["memory_events"]["inputSchema"]
+        self.assertEqual(by_name["episode_forget"]["inputSchema"]["required"], ["id"])
+        self.assertEqual(by_name["episode_supersede"]["inputSchema"]["required"], ["old_id", "body"])
+        self.assertNotIn("required", by_name["episode_list"]["inputSchema"])
+        self.assertEqual(
+            by_name["episode_list"]["inputSchema"]["properties"]["status"]["enum"],
+            ["active", "archived", "superseded", "all"],
+        )
+        self.assertNotIn("memory_events", by_name)
+        self.assertNotIn("required", by_name["memory_list_events"]["inputSchema"])
+        events_schema = by_name["memory_list_events"]["inputSchema"]
         self.assertIn("id", events_schema["properties"])
         self.assertEqual(events_schema["properties"]["id"]["type"], "integer")
         self.assertIn("记忆编号", events_schema["properties"]["id"]["description"])
@@ -126,7 +136,7 @@ class ProtocolTests(McpTestBase):
 
     def test_tools_call_arguments_default_to_empty(self):
         srv = self.make_server()
-        resp = self.rpc(srv, "tools/call", {"name": "memory_events"})
+        resp = self.rpc(srv, "tools/call", {"name": "memory_list_events"})
         self.assertIn("result", resp)
         self.assertFalse(resp["result"].get("isError"))
         self.assertIn("还没有事件记录", resp["result"]["content"][0]["text"])
@@ -188,7 +198,7 @@ class ProtocolTests(McpTestBase):
         self.assertEqual(rc, 0)
         replies = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual([r.get("id") for r in replies], [1, 2, None, 3])
-        self.assertEqual(len(replies[1]["result"]["tools"]), 9)
+        self.assertEqual(len(replies[1]["result"]["tools"]), 12)
         self.assertEqual(replies[2]["error"]["code"], -32700)
         self.assertIsNone(srv._conn)
 
@@ -230,7 +240,7 @@ class MemoryToolTests(McpTestBase):
         self.assertEqual(text, "没有找到编号为 #1 的记忆。")
         _, text = self.call(srv, "memory_supersede", old_id=1, text="x")
         self.assertEqual(text, "旧条目 #1 不存在。")
-        _, text = self.call(srv, "memory_events")
+        _, text = self.call(srv, "memory_list_events")
         self.assertEqual(text, "还没有事件记录。")
         _, text = self.call(srv, "episode_search", query="anything")
         self.assertEqual(text, "卷宗库是空的。")
@@ -348,7 +358,7 @@ class MemoryToolTests(McpTestBase):
             kw_event["detail"],
             {"from": "《已隐去：密钥》", "to": "普通标签, 《已隐去：密钥》"},
         )
-        _, events_text = self.call(srv, "memory_events", id=1)
+        _, events_text = self.call(srv, "memory_list_events", id=1)
         self.assertNotIn(secret, events_text)
         self.assertIn("keywords", events_text)
         _, read_text = self.call(srv, "memory_read", id=1)
@@ -396,26 +406,26 @@ class MemoryToolTests(McpTestBase):
         self.assertIn("用户喜欢喝乌龙茶", text)  # soft delete keeps the text traceable
         _, text = self.call(srv, "memory_forget", id=1)
         self.assertEqual(text, "#1 已经是归档状态。")
-        _, text = self.call(srv, "memory_events", limit=50)
+        _, text = self.call(srv, "memory_list_events", limit=50)
         self.assertIn("add", text)
         self.assertIn("status", text)
         self.assertIn("text=（已隐去）", text)
         self.assertIn("偏好已变化", text)
         steps = text.splitlines()
         self.assertEqual(len(steps), 3)
-        _, status_only = self.call(srv, "memory_events", kind="status")
+        _, status_only = self.call(srv, "memory_list_events", kind="status")
         self.assertEqual(len(status_only.splitlines()), 1)
         self.assertIn("from=（已隐去）", status_only)
         self.assertIn("to=（已隐去）", status_only)
         self.assertIn("偏好已变化", status_only)
-        _, text = self.call(srv, "memory_events", kind="bogus")
+        _, text = self.call(srv, "memory_list_events", kind="bogus")
         self.assertIn("没有「bogus」这一类", text)
         self.assertIn("add", text)
-        _, one = self.call(srv, "memory_events", limit=1)
+        _, one = self.call(srv, "memory_list_events", limit=1)
         self.assertEqual(len(one.splitlines()), 1)
-        _, by_id = self.call(srv, "memory_events", id=1)
+        _, by_id = self.call(srv, "memory_list_events", id=1)
         self.assertEqual(len(by_id.splitlines()), 2)
-        _, all_rows = self.call(srv, "memory_events", limit="bad")
+        _, all_rows = self.call(srv, "memory_list_events", limit="bad")
         self.assertEqual(len(all_rows.splitlines()), 3)
 
     def test_supersede_flow(self):
@@ -472,7 +482,7 @@ class MemoryToolTests(McpTestBase):
         self.call(srv, "memory_supersede", old_id=1, text="新方案乙。")
         rows = events.read(self.events_path)
         self.assertEqual([r["kind"] for r in rows], ["add", "add", "supersede"])
-        _, text = self.call(srv, "memory_events", kind="supersede")
+        _, text = self.call(srv, "memory_list_events", kind="supersede")
         self.assertIn("supersede", text)
         self.assertIn("#1,#2", text)
         self.assertNotIn("旧方案甲", text)
@@ -483,17 +493,17 @@ class MemoryToolTests(McpTestBase):
         self.call(srv, "memory_remember", text="第一条事件记录", keywords="测试")
         self.call(srv, "memory_remember", text="第二条事件记录", keywords="测试")
         self.call(srv, "memory_supersede", old_id=1, text="新版第一条记录")
-        _, text = self.call(srv, "memory_events", id=1)
+        _, text = self.call(srv, "memory_list_events", id=1)
         self.assertIn("add", text)
         self.assertIn("supersede", text)
         self.assertIn("#1", text)
         self.assertNotIn("#2", text)
-        _, text = self.call(srv, "memory_events", id=2, kind="add")
+        _, text = self.call(srv, "memory_list_events", id=2, kind="add")
         self.assertIn("#2", text)
         self.assertNotIn("#1", text)
-        _, text = self.call(srv, "memory_events", id=999)
+        _, text = self.call(srv, "memory_list_events", id=999)
         self.assertIn("还没有事件记录", text)
-        bad = self.rpc(srv, "tools/call", {"name": "memory_events", "arguments": {"id": "not-a-number"}})
+        bad = self.rpc(srv, "tools/call", {"name": "memory_list_events", "arguments": {"id": "not-a-number"}})
         self.assertTrue(bad["result"].get("isError"))
         self.assertEqual(self.rpc(srv, "ping")["result"], {})
 
@@ -574,7 +584,7 @@ class EpisodeToolTests(McpTestBase):
         self.assertEqual([r["kind"] for r in rows], ["slot"])
         self.assertEqual(rows[0]["source"], "episode")
         self.assertEqual(rows[0]["detail"]["episode"], "ep1")
-        _, text = self.call(srv, "memory_events")
+        _, text = self.call(srv, "memory_list_events")
         self.assertIn("slot", text)
         self.assertIn("title=（已隐去）", text)
         self.assertNotIn("Ep one", text)
@@ -690,7 +700,19 @@ class ReadWriteGateTests(McpTestBase):
         _, text = self.call(srv, "episode_search", query="runbook deploy backup", limit=10)
         self.assertIn("op-ep", text)
         self.assertNotIn("ag-ep", text)
-        _, text = self.call(srv, "memory_events", limit=100)
+        _, text = self.call(srv, "episode_list")
+        self.assertIn("op-ep", text)
+        self.assertNotIn("ag-ep", text)
+        self.assertNotIn("Agent secret runbook", text)
+        _, text = self.call(srv, "episode_forget", id="ag-ep", reason="x")
+        self.assertIn("不在可读范围", text)
+        self.assertEqual(episodes.read("ag-ep", episodes_dir=self.episodes_dir)["status"], "active")
+        before = sorted(p.name for p in self.episodes_dir.glob("*.md"))
+        _, text = self.call(srv, "episode_supersede", old_id="ag-ep", body="trying to replace hidden episode")
+        self.assertIn("不在可读范围", text)
+        self.assertEqual(sorted(p.name for p in self.episodes_dir.glob("*.md")), before)
+        self.assertEqual(episodes.read("ag-ep", episodes_dir=self.episodes_dir)["status"], "active")
+        _, text = self.call(srv, "memory_list_events", limit=100)
         self.assertNotIn("Agent secret runbook", text)
         self.assertNotIn("Public", text)
         # writes through MCP are still owned by operator and visible
@@ -715,6 +737,9 @@ class ReadWriteGateTests(McpTestBase):
         _, text = self.call(srv, "episode_search", query="runbook deploy backup", limit=10)
         self.assertIn("op-ep", text)
         self.assertIn("ag-ep", text)
+        _, text = self.call(srv, "episode_list")
+        self.assertIn("op-ep", text)
+        self.assertIn("ag-ep", text)
         _, text = self.call(srv, "memory_remember", text="新写一条仍归 operator。", keywords="归属")
         self.assertIn("归属 operator", text)
         newest = store.list_all(srv.conn)[-1]
@@ -735,6 +760,8 @@ class ReadWriteGateTests(McpTestBase):
         episodes.save("ag-only", "Agent only episode", "agent body deploy", episodes_dir=self.episodes_dir, owner="agent")
         _, text = self.call(srv, "episode_search", query="agent episode deploy")
         self.assertIn("默认只允许读取归属 operator 的卷宗", text)
+        _, text = self.call(srv, "episode_list")
+        self.assertIn("默认只允许读取归属 operator 的卷宗", text)
 
     def test_explicit_read_agent_overrides_env(self):
         os.environ["AGENT_MEMORY_READ_AGENT"] = "1"
@@ -748,6 +775,239 @@ class ReadWriteGateTests(McpTestBase):
             self.assertEqual(config.read_agent(), expected, repr(value))
         os.environ.pop("AGENT_MEMORY_READ_AGENT", None)
         self.assertFalse(config.read_agent())
+
+
+class EpisodeLifecycleToolTests(McpTestBase):
+    def test_list_default_active_status_filter_and_columns(self):
+        srv = self.make_server()
+        _, text = self.call(srv, "episode_list")
+        self.assertIn("卷宗库是空的", text)
+        self.call(srv, "episode_save", id="e1", title="One", body="body one")
+        self.call(srv, "episode_save", id="e2", title="Two", body="body two")
+        self.call(srv, "episode_forget", id="e2", reason="old plan")
+        _, text = self.call(srv, "episode_list")
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "编号 | 标题 | 时间 | 归属 | 状态")
+        self.assertIn("e1", text)
+        self.assertIn("| active", text)
+        self.assertNotIn("e2", text)
+        _, text = self.call(srv, "episode_list", status="archived")
+        self.assertIn("e2", text)
+        self.assertIn("| archived", text)
+        self.assertNotIn("e1", text)
+        _, text = self.call(srv, "episode_list", status="superseded")
+        self.assertIn("没有状态为 superseded 的卷宗", text)
+        _, text = self.call(srv, "episode_list", status="all")
+        self.assertIn("e1", text)
+        self.assertIn("e2", text)
+        _, text = self.call(srv, "episode_list", status="bogus")
+        self.assertIn("active / archived / superseded / all", text)
+        self.call(srv, "episode_save", id="e3", title="Three", body="body three")
+        self.call(srv, "episode_supersede", old_id="e3", body="body three v2")
+        _, text = self.call(srv, "episode_list", status="superseded")
+        self.assertIn("e3", text)
+        self.assertIn("| superseded", text)
+        _, text = self.call(srv, "episode_list", limit=1)
+        self.assertEqual(len(text.splitlines()), 2)
+
+    def test_forget_archives_softly_and_records_event(self):
+        srv = self.make_server()
+        self.call(srv, "episode_save", id="old-plan", title="Old plan", body="Deploy on Friday with backup.")
+        _, text = self.call(srv, "episode_forget", id="old-plan", reason="replaced by new plan")
+        self.assertIn("已归档卷宗 old-plan", text)
+        self.assertTrue((self.episodes_dir / "old-plan.md").is_file())
+        stored = episodes.read("old-plan", episodes_dir=self.episodes_dir)
+        self.assertEqual(stored["status"], "archived")
+        self.assertEqual(stored["archive_reason"], "replaced by new plan")
+        self.assertEqual(stored["superseded_by"], "")
+        self.assertEqual(stored["superseded_at"], "")
+        self.assertIn("Deploy on Friday with backup.", stored["body"])
+        _, text = self.call(srv, "episode_read", id="old-plan")
+        self.assertIn("状态：archived · 归档原因：replaced by new plan", text)
+        self.assertIn("Deploy on Friday with backup.", text)
+        _, text = self.call(srv, "episode_search", query="Friday deploy backup")
+        self.assertNotIn("old-plan", text)
+        _, text = self.call(srv, "episode_forget", id="old-plan")
+        self.assertIn("已经是归档状态", text)
+        _, text = self.call(srv, "episode_forget", id="missing")
+        self.assertIn("没有找到卷宗", text)
+        rows = events.read(self.events_path)
+        self.assertEqual([r["kind"] for r in rows], ["slot", "status"])
+        self.assertEqual(rows[1]["source"], "episode")
+        self.assertEqual(rows[1]["detail"]["episode"], "old-plan")
+        self.assertEqual(rows[1]["detail"]["status"], "archived")
+        self.assertEqual(rows[1]["detail"]["reason"], "replaced by new plan")
+        _, text = self.call(srv, "memory_list_events", limit=50)
+        self.assertIn("status", text)
+
+    def test_supersede_inherits_fields_and_records_events(self):
+        srv = self.make_server()
+        self.call(
+            srv,
+            "episode_save",
+            id="old",
+            title="Deploy policy",
+            body="Deploy on Friday.",
+            keywords=["deploy", "policy"],
+            lesson="Backup first.",
+            importance=0.7,
+        )
+        _, text = self.call(srv, "episode_supersede", old_id="old", body="Deploy on Monday with restore drill.")
+        self.assertIn("取代 old", text)
+        rows = episodes.list(self.episodes_dir, status="all")
+        self.assertEqual(len(rows), 2)
+        old = episodes.read("old", episodes_dir=self.episodes_dir)
+        self.assertEqual(old["status"], "superseded")
+        new_id = old["superseded_by"]
+        self.assertTrue(new_id)
+        self.assertTrue(old["superseded_at"])
+        self.assertEqual(old["archive_reason"], "")
+        self.assertEqual(old["body"].rstrip("\n"), "Deploy on Friday.")
+        new = episodes.read(new_id, episodes_dir=self.episodes_dir)
+        self.assertEqual(new["status"], "active")
+        self.assertEqual(new["title"], "Deploy policy")
+        self.assertEqual(new["keywords"], ["deploy", "policy"])
+        self.assertEqual(new["lesson"], "Backup first.")
+        self.assertAlmostEqual(new["importance"], 0.7)
+        self.assertEqual(new["owner"], "operator")
+        self.assertEqual(new["body"].rstrip("\n"), "Deploy on Monday with restore drill.")
+        self.assertEqual(new["superseded_by"], "")
+        self.assertEqual(new["superseded_at"], "")
+        self.assertEqual(new["archive_reason"], "")
+        _, text = self.call(srv, "episode_read", id="old")
+        self.assertIn("状态：superseded · 被替代为 " + new_id, text)
+        self.assertIn("Deploy on Friday.", text)
+        _, text = self.call(srv, "episode_read", id=new_id)
+        self.assertIn("状态：active", text)
+        _, text = self.call(srv, "episode_search", query="Deploy policy", limit=10)
+        self.assertIn(new_id, text)
+        self.assertNotIn("编号：old\n", text)
+        _, text = self.call(srv, "episode_list")
+        self.assertIn(new_id, text)
+        self.assertNotIn(" | old | ", text)
+        kinds = [r["kind"] for r in events.read(self.events_path)]
+        self.assertEqual(kinds, ["slot", "slot", "supersede"])
+        sup = events.read(self.events_path)[2]
+        self.assertEqual(sup["source"], "episode")
+        self.assertEqual(sup["detail"]["old_id"], "old")
+        self.assertEqual(sup["detail"]["new_id"], new_id)
+        self.assertEqual(sup["detail"]["episode"], "old")
+        _, text = self.call(srv, "episode_supersede", old_id="old", body="again")
+        self.assertIn("只有 active 的卷宗能被取代", text)
+        self.assertEqual(len(episodes.list(self.episodes_dir, status="all")), 2)
+        _, text = self.call(srv, "episode_supersede", old_id="missing", body="x")
+        self.assertIn("没有找到卷宗", text)
+
+    def test_supersede_can_override_inherited_fields(self):
+        srv = self.make_server()
+        self.call(srv, "episode_save", id="o", title="Old title", body="Old body", keywords="a, b", lesson="Old lesson", importance=0.4)
+        _, text = self.call(
+            srv,
+            "episode_supersede",
+            old_id="o",
+            title="New title",
+            body="New body",
+            keywords="x, y",
+            lesson="New lesson",
+            importance=0.95,
+        )
+        self.assertIn("已用卷宗", text)
+        old = episodes.read("o", episodes_dir=self.episodes_dir)
+        new = episodes.read(old["superseded_by"], episodes_dir=self.episodes_dir)
+        self.assertEqual(new["title"], "New title")
+        self.assertEqual(new["keywords"], ["x", "y"])
+        self.assertEqual(new["lesson"], "New lesson")
+        self.assertAlmostEqual(new["importance"], 0.95)
+        self.assertEqual(old["title"], "Old title")
+        self.assertEqual(old["lesson"], "Old lesson")
+
+    def test_forget_refuses_superseded(self):
+        srv = self.make_server()
+        self.call(srv, "episode_save", id="o", title="T", body="B")
+        self.call(srv, "episode_supersede", old_id="o", body="B2")
+        old = episodes.read("o", episodes_dir=self.episodes_dir)
+        _, text = self.call(srv, "episode_forget", id="o", reason="x")
+        self.assertIn("已被取代", text)
+        self.assertIn(old["superseded_by"], text)
+        self.assertEqual(episodes.read("o", episodes_dir=self.episodes_dir)["status"], "superseded")
+
+    def test_supersede_failure_leaves_no_partial_state(self):
+        srv = self.make_server()
+        self.call(srv, "episode_save", id="o", title="T", body="B")
+        before = sorted(p.name for p in self.episodes_dir.glob("*.md"))
+        events_before = events.read(self.events_path)
+        with mock.patch.object(episodes, "mark_superseded", side_effect=RuntimeError("disk full")):
+            raw = self.rpc(
+                srv,
+                "tools/call",
+                {"name": "episode_supersede", "arguments": {"old_id": "o", "body": "new body"}},
+            )
+        result = raw["result"]
+        text = "\n".join(c.get("text", "") for c in result.get("content", []))
+        self.assertTrue(result.get("isError") or "取代失败" in text)
+        self.assertIn("回滚", text)
+        self.assertEqual(sorted(p.name for p in self.episodes_dir.glob("*.md")), before)
+        old = episodes.read("o", episodes_dir=self.episodes_dir)
+        self.assertEqual(old["status"], "active")
+        self.assertEqual(old["body"].rstrip("\n"), "B")
+        self.assertEqual(old["superseded_by"], "")
+        self.assertEqual(events.read(self.events_path), events_before)
+        self.assertEqual(list(self.episodes_dir.glob("*.tmp")), [])
+        # a subsequent successful supersede still works
+        _, text = self.call(srv, "episode_supersede", old_id="o", body="new body")
+        self.assertIn("取代 o", text)
+        self.assertEqual(len(episodes.list(self.episodes_dir, status="all")), 2)
+
+    def test_supersede_save_failure_leaves_old_untouched(self):
+        srv = self.make_server()
+        self.call(srv, "episode_save", id="o", title="T", body="B")
+        before = sorted(p.name for p in self.episodes_dir.glob("*.md"))
+        with mock.patch.object(episodes, "save", side_effect=OSError("no space")):
+            raw = self.rpc(
+                srv,
+                "tools/call",
+                {"name": "episode_supersede", "arguments": {"old_id": "o", "body": "new body"}},
+            )
+        result = raw["result"]
+        text = "\n".join(c.get("text", "") for c in result.get("content", []))
+        self.assertTrue(result.get("isError") or "取代失败" in text)
+        self.assertEqual(sorted(p.name for p in self.episodes_dir.glob("*.md")), before)
+        self.assertEqual(episodes.read("o", episodes_dir=self.episodes_dir)["status"], "active")
+
+    def test_legacy_episode_without_lifecycle_fields_defaults_active(self):
+        srv = self.make_server()
+        self.episodes_dir.mkdir(parents=True, exist_ok=True)
+        legacy = "\n".join(
+            [
+                "---",
+                "id: legacy",
+                "title: Legacy episode",
+                "created_at: 2026-01-01T00:00:00+00:00",
+                "agent_id: default",
+                "owner: operator",
+                "importance: 0.8",
+                "keywords: legacy, deploy",
+                "sources:",
+                "lesson: Keep backups.",
+                "---",
+                "",
+                "Legacy body about deploy backup.",
+                "",
+            ]
+        )
+        (self.episodes_dir / "legacy.md").write_text(legacy, encoding="utf-8", newline="\n")
+        _, text = self.call(srv, "episode_read", id="legacy")
+        self.assertIn("状态：active", text)
+        _, text = self.call(srv, "episode_list")
+        self.assertIn("legacy", text)
+        _, text = self.call(srv, "episode_search", query="legacy deploy backup")
+        self.assertIn("legacy", text)
+        _, text = self.call(srv, "episode_forget", id="legacy", reason="cleanup")
+        self.assertIn("已归档卷宗 legacy", text)
+        raw = (self.episodes_dir / "legacy.md").read_text(encoding="utf-8")
+        self.assertIn("status: archived", raw)
+        self.assertIn("archive_reason: cleanup", raw)
+        self.assertIn("Legacy body about deploy backup.", raw)
 
 
 class SelftestTests(McpTestBase):

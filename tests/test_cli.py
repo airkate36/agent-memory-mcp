@@ -86,7 +86,7 @@ class CliBasicsTests(CliTestBase):
     def test_version_and_help(self):
         proc = self.run_cli("--version")
         self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout.strip(), "agent-memory-mcp 0.1.0")
+        self.assertEqual(proc.stdout.strip(), "agent-memory-mcp 0.2.0")
 
         proc = self.run_cli("--help")
         self.assertEqual(proc.returncode, 0)
@@ -370,7 +370,7 @@ class CliServerTests(CliTestBase):
         self.assertEqual(sorted(by_id), [1, 2, 3, 4])
         self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agent-memory-mcp")
         self.assertEqual(by_id[1]["result"]["protocolVersion"], "2024-11-05")
-        self.assertEqual(len(by_id[2]["result"]["tools"]), 9)
+        self.assertEqual(len(by_id[2]["result"]["tools"]), 12)
         search = by_id[3]["result"]
         self.assertFalse(search.get("isError"))
         self.assertIn("记忆库是空的", search["content"][0]["text"])
@@ -412,7 +412,7 @@ class CliServerTests(CliTestBase):
             proc = self.run_cli(*args)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             lines = [line for line in proc.stdout.splitlines() if line.strip()]
-            self.assertEqual(lines[0], "agent-memory-mcp 0.1.0 selftest")
+            self.assertEqual(lines[0], "agent-memory-mcp 0.2.0 selftest")
             self.assertEqual(lines[-1], "selftest: PASS")
             ok_lines = [line for line in lines if "[ok]" in line]
             self.assertGreaterEqual(len(ok_lines), 15)
@@ -433,7 +433,7 @@ class CliServerTests(CliTestBase):
             script=[str(ROOT / "examples" / "client_demo.py")],
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("server: agent-memory-mcp 0.1.0 (protocol 2024-11-05)", proc.stdout)
+        self.assertIn("server: agent-memory-mcp 0.2.0 (protocol 2024-11-05)", proc.stdout)
         self.assertIn("memory_supersede", proc.stdout)
         self.assertIn("remember: 已记下 1 条", proc.stdout)
         self.assertIn("episode search: 找到 1 份卷宗", proc.stdout)

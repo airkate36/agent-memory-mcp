@@ -6,6 +6,7 @@ It launches ``python -m agent_memory_mcp`` as a child process, talks JSON-RPC
 
     initialize -> notifications/initialized -> tools/list
     -> memory_remember -> memory_search -> episode_save -> episode_search
+    -> episode_supersede -> episode_list -> episode_read -> episode_forget
 
 By default the demo uses a throwaway temporary ``AGENT_MEMORY_HOME`` and
 deletes it afterwards, so it never touches your real memory store.  Pass
@@ -139,7 +140,7 @@ def main(argv=None) -> int:
             {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "agent-memory-demo", "version": "0.1.0"},
+                "clientInfo": {"name": "agent-memory-demo", "version": "0.2.0"},
             },
         )
         info = init["result"]["serverInfo"]
@@ -166,6 +167,31 @@ def main(argv=None) -> int:
         print("episode search:", client.call_tool(
             "episode_search", {"query": "backup migration", "limit": 3}
         ).splitlines()[0])
+        print("episode supersede:", client.call_tool(
+            "episode_supersede",
+            {
+                "old_id": "demo-episode",
+                "body": "Deploy checklist v2: verify and restore-test the backup before migrating.",
+            },
+        ))
+        print("episode list (active):", client.call_tool(
+            "episode_list", {"status": "active", "limit": 5}
+        ).splitlines()[1:])
+        print("episode read (superseded old, still traceable):", client.call_tool(
+            "episode_read", {"id": "demo-episode"}
+        ).splitlines()[:6])
+        newest_id = None
+        for line in client.call_tool("episode_list", {"status": "active"}).splitlines()[1:]:
+            if " | Demo episode | " in line:
+                newest_id = line.split(" | ", 1)[0]
+                break
+        if newest_id:
+            print("episode forget:", client.call_tool(
+                "episode_forget", {"id": newest_id, "reason": "demo finished"}
+            ))
+            print("episode list (archived):", client.call_tool(
+                "episode_list", {"status": "archived", "limit": 5}
+            ).splitlines()[1:])
         return 0
     finally:
         client.close()

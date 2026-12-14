@@ -59,6 +59,27 @@ class EventLogTests(TempDirCase):
         self.assertIn("《已隐去：密钥》", events.render([row]))
         self.assertNotIn(secret, events.render([row]))
 
+    def test_episode_id_fields_survive_card_number_redaction(self):
+        generated = "ep-20261215-065032-deploy-policy"
+        event = events.log(
+            "supersede",
+            detail={"episode": generated, "old_id": generated, "new_id": "new-ep", "title": "Title"},
+            path=self.events_path,
+        )
+        self.assertEqual(event["detail"]["episode"], generated)
+        self.assertEqual(event["detail"]["old_id"], generated)
+        self.assertEqual(event["detail"]["new_id"], "new-ep")
+        rendered = events.render(events.read(self.events_path))
+        self.assertIn(f"episode={generated}", rendered)
+        self.assertIn(f"old_id={generated}", rendered)
+        # Non-identifier fields still go through full redaction; a secret in an
+        # id-shaped key is still masked because it does not match the id grammar.
+        secret = "sk-abcdefghijklmnop123456"
+        event2 = events.log("note", detail={"new_id": secret, "other": generated}, path=self.events_path)
+        self.assertNotEqual(event2["detail"]["new_id"], secret)
+        self.assertIn("已隐去", event2["detail"]["new_id"])
+        self.assertNotIn(secret, self.events_path.read_text(encoding="utf-8"))
+
     def test_append_only_chronological_and_limits(self):
         for i in range(5):
             events.log("note", ids=[i], detail={"n": i}, path=self.events_path)

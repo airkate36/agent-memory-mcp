@@ -20,7 +20,7 @@ network.
 
 - 纯 Python 标准库（`sqlite3`、`json`、`pathlib` 等），Python ≥ 3.10，零第三方运行依赖。
 - 一行一条 JSON 的 MCP stdio 服务，协议 `2024-11-05`，服务名 `agent-memory-mcp`。
-- 9 个 MCP 工具：6 个印象工具 + 3 个卷宗工具。
+- 12 个 MCP 工具：6 个印象工具 + 6 个卷宗工具。
 - 默认只读 `owner == "operator"` 的记忆；写入固定归属 `operator`；敏感号密与关键词落库前打码。
 
 ## 三层记忆
@@ -34,7 +34,7 @@ network.
 三层都是**真源**，彼此不派生：印象不会覆盖原始对话，卷宗也不会替代印象。事件流水
 （`events.jsonl`）只追加地记录变更，用于追溯。
 
-注意「三层记忆 + MCP」的边界：MCP 工具只覆盖**印象层（6 个）和卷宗层（3 个）**；
+注意「三层记忆 + MCP」的边界：MCP 工具只覆盖**印象层（6 个）和卷宗层（6 个）**；
 对话层 `messages` 没有任何 MCP 工具，需要宿主程序自行调用库 API
 `store.add_message(...)` / `store.recent_messages(...)` 读写。
 
@@ -140,17 +140,20 @@ python -m agent_memory_mcp selftest
 | `memory_remember` | `text`（必填）, `keywords`（可选，逗号分隔或数组）, `importance`（可选，0.05–1，默认 0.8） | 正文与每个关键词打码 → 切分 → 去重写入；返回写了多少条。超长文本最多拆 3 条（每段 ≤40 字），超出部分不写入并在回执里说明。 |
 | `memory_forget` | `id`, `reason`（可选） | 软删除：标记 `archived`，正文保留可追溯，不再被召回；写 `status` 事件。 |
 | `memory_supersede` | `old_id`, `text`, `keywords`（可选）, `importance`（可选） | 写入新条并让旧条变为 `superseded`（`superseded_by` 指向新条）；旧条必须是 `active`/`faded`；新内容重复时旧条不改；失败回滚归档新条。 |
-| `memory_events` | `limit`（默认 20，1–200）, `kind`（可选）, `id`（可选，按印象编号过滤） | 查看最近事件流水；`detail` 里的 `text`/`title`/`from`/`to` 在返回时打码，写入 `events.jsonl` 前所有字符串字段与备注也已脱敏。 |
+| `memory_list_events` | `limit`（默认 20，1–200）, `kind`（可选）, `id`（可选，按印象编号过滤） | 查看最近事件流水（包括卷宗保存、取代与归档）；`detail` 里的 `text`/`title`/`from`/`to` 在返回时打码，写入 `events.jsonl` 前字符串字段与备注已脱敏（卷宗 id 字段除外，仅保留结构可追溯的生成 id）。 |
 
 可选 `min_score`（默认 0.5）可在评测/调试时放宽检索门槛，不写进工具的公开 schema。
 
-**卷宗层（3 个）**
+**卷宗层（6 个）**
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
 | `episode_save` | `title`（必填）, `body`（必填）, `id`（可选）, `keywords`（可选）, `lesson`（可选） | 写入或覆盖 `episodes/<id>.md`；不传 id 自动生成 `ep-<日期>-<时间>-<slug>`；标题/正文/结论/关键词落盘前打码。 |
-| `episode_read` | `id` | 返回卷宗元信息与正文（标题、关键词、结论、正文读取时打码，手工改过的 Markdown 也生效）。 |
-| `episode_search` | `query`（必填）, `limit`（默认 5，1–20） | 在标题+正文+结论上做 bigram 检索，返回相关度与 120 字摘录、结论（摘录、标题、结论均打码）。 |
+| `episode_read` | `id` | 返回卷宗元信息、状态与正文：带「状态」行（`active` / `archived` / `superseded`；被取代时显示 `被替代为 <new_id>`）；归档与被取代的卷宗仍可读、可追溯（标题、关键词、结论、正文、归档原因读取时打码，手工改过的 Markdown 也生效）。 |
+| `episode_search` | `query`（必填）, `limit`（默认 5，1–20） | 只在 **active** 卷宗的标题+正文+结论上做 bigram 检索，返回相关度与 120 字摘录、结论（摘录、标题、结论均打码）。 |
+| `episode_list` | `status`（默认 `active`；`active` / `archived` / `superseded` / `all`）, `limit`（默认 20，1–100） | 按 `编号 \| 标题 \| 时间 \| 归属 \| 状态` 列出可读卷宗，受 owner 读侧闸约束。 |
+| `episode_forget` | `id`（必填）, `reason`（可选） | 软归档：把 `active` 卷宗标记为 `archived` 并记下 `archive_reason`，正文与文件保留，不再被检索；已归档/已取代返回提示；受 owner 读侧闸约束。 |
+| `episode_supersede` | `old_id`, `body`（必填）；`title`, `keywords`, `lesson`, `importance`（可选） | 新建卷宗（自动生成新 id，归属 `operator`，状态 `active`）并把旧卷宗标记为 `superseded`（写入 `superseded_by` / `superseded_at`）；未给的 title/keywords/lesson/importance 默认继承旧值（title 默认沿用旧标题）；旧卷宗必须为 `active` 且可读。事件流水记一条 `supersede`（detail 含旧/新 id）；失败回滚新文件，旧卷宗不改动。 |
 
 **协议行为**：`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`；
 通知没有 `id` 不回包。坏 JSON 回 `-32700`，合法但非对象回 `-32600`，未知方法回 `-32601`，
@@ -161,8 +164,9 @@ python -m agent_memory_mcp selftest
 
 - **不发网**：没有任何网络代码、遥测或下载；数据只在 `AGENT_MEMORY_HOME` 与 stderr。
 - **读侧闸**：MCP 默认只返回 `owner == "operator"` 的印象与卷宗；`memory_search`/`memory_read`/
-  `memory_supersede`/`memory_forget`/`episode_read`/`episode_search` 都受它约束；设置
-  `AGENT_MEMORY_READ_AGENT=1` 才放开。`memory_events` 不按 owner 过滤（事件流水整体可见）。
+  `memory_supersede`/`memory_forget`/`episode_read`/`episode_search`/`episode_list`/
+  `episode_forget`/`episode_supersede` 都受它约束；设置 `AGENT_MEMORY_READ_AGENT=1` 才放开。
+  `memory_list_events` 不按 owner 过滤（事件流水整体可见）。
 - **写侧归属**：MCP 与 CLI 写入 `impressions`、`episodes` 时 owner 固定为 `operator`；其他 owner
   的数据只能通过库 API（`api.remember(owner=...)` / `store.add_impression(owner=...)` /
   `episodes.save(owner=...)`）写入，适合宿主程序把蒸馏结果与助手的主动记忆分开。
@@ -196,11 +200,12 @@ python -m agent_memory_mcp selftest
 - 超长文本超过 3×40 字的部分不会自动保存，回执会提示剩余段数。
 - 敏感信息是正则规则（银行卡 Luhn、证件、`sk-` 等密钥、私钥块、密码/验证码上下文词），
   不保证回忆出所有自由格式秘密；不要把它当合规脱敏系统。
-- `memory_events` 不做 owner 过滤，事件里的正文片段与标题已打码，但仍可能暴露操作时间与条数。
+- `memory_list_events` 不做 owner 过滤，事件里的正文片段与标题已打码，但仍可能暴露操作时间与条数。
 - FTS5 索引按内容指纹判断是否过期，检索时按需重建；FTS5 不可用时自动跳过，不报错。
 - 单进程本地 SQLite，未实现多进程并发写协调、加密、服务端鉴权与网络传输。
-- 卷宗是普通 Markdown，front matter 只保证 `id`/`title`/`created_at` 等基础字段，手改文件可读，
-  但手改后需自行保持格式（解析器坏行会跳过，不让检索崩溃）。
+- 卷宗是普通 Markdown，front matter 包含基础字段与生命周期字段（`status`、`superseded_by`、
+  `superseded_at`、`archive_reason`）；缺少生命周期字段的旧文件按 `active` 读取。归档/被取代的卷宗
+  从默认列表与检索中隐藏，但仍留在磁盘上可追溯；手改文件可读，但需自行保持格式（解析器坏行会跳过，不让检索崩溃）。
 
 ## 测试与自检
 
