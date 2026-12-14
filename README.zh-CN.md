@@ -3,10 +3,15 @@
 [![Tests](https://github.com/airkate36/agent-memory-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/airkate36/agent-memory-mcp/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python >= 3.10](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![agent-memory-mcp MCP server](https://glama.ai/mcp/servers/airkate36/agent-memory-mcp/badges/score.svg)](https://glama.ai/mcp/servers/airkate36/agent-memory-mcp)
 
 简体中文 | [English](README.md)
 
 本地优先的「三层记忆」+ MCP stdio 服务：给 AI 助手一个可以长期记住事实、又能追溯变更的私有记忆库。
+
+## Glama 列表
+
+本项目已收录在 [Glama](https://glama.ai/mcp/servers/airkate36/agent-memory-mcp)。你可以在列表页浏览它提供的工具和质量分，也可以不安装、先用 [MCP Inspector](https://glama.ai/mcp/inspector) 在线试用。
 
 A small, dependency-free Python package that gives an AI assistant a local three-layer memory
 (verbatim messages, atomic impressions, Markdown episodes) and exposes it to MCP clients over

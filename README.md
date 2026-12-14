@@ -4,6 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python >= 3.10](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![MCP: stdio](https://img.shields.io/badge/MCP-stdio-6b46c1.svg)](https://modelcontextprotocol.io)
+[![agent-memory-mcp MCP server](https://glama.ai/mcp/servers/airkate36/agent-memory-mcp/badges/score.svg)](https://glama.ai/mcp/servers/airkate36/agent-memory-mcp)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -19,6 +20,12 @@ audited — all inside SQLite and plain Markdown files on your own machine.
 
 > If you need a hosted, multi-user memory platform or semantic vector search, this is not that.
 > It is a deliberately small, inspectable memory layer for one person and their local agents.
+
+## Glama listing
+
+This server is listed on [Glama](https://glama.ai/mcp/servers/airkate36/agent-memory-mcp).
+The listing lets you browse its tools and quality score, and you can test the server online with
+the [MCP Inspector](https://glama.ai/mcp/inspector) before installing it locally.
 
 ## Why another memory server?
 
