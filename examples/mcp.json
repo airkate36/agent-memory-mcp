@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agent-memory-mcp": {
+      "command": "agent-memory-mcp",
+      "args": [],
+      "env": {
+        "AGENT_MEMORY_HOME": "~/.agent-memory-mcp"
+      }
+    }
+  }
+}

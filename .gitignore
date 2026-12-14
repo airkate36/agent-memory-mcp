@@ -1,0 +1,39 @@
+# Local memory data (never commit what the assistant remembers)
+.agent-memory-mcp/
+.agent-memory/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+events.jsonl
+events-*.jsonl
+episodes/
+synonyms.json
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyc
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# pip build temp dirs (can embed absolute local paths)
+pip-build-env-*/
+pip-build-tracker-*/
+pip-ephem-wheel-cache-*/
+pip-install-*/
+pip-wheel-*/
+
+# Tests and editors
+tests/.tmp/
+.idea/
+.vscode/
+.DS_Store
